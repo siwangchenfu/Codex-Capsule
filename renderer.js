@@ -217,7 +217,10 @@
       return;
     }else if(active==='context'){
       if(!c){pop.append(element('strong','heading',panels.context),element('div','stamp','等待本聊天的用量记录'));return}
-      pop.append(element('strong','heading cache','缓存命中 '+(c.cacheRate==null?'—':num(c.cacheRate)+'%')));
+      const cacheHeading=element('strong','heading cache');
+      cacheHeading.append(element('span','','缓存命中 '+(c.cacheRate==null?'—':num(c.cacheRate)+'%')),
+        element('small','cache-scope','最近一次请求'));
+      pop.append(cacheHeading);
       const usage=element('div','ctx-usage');
       usage.append(element('b','',num(c.percent)+'% 已用'),element('span','',kilo(c.used)+' / '+kilo(c.max)));
       const bar=element('div','ctx-bar'),fill=element('div','ctx-fill');
@@ -363,7 +366,9 @@
       .percent{text-align:right}.meter{width:13px;height:13px;border-radius:50%;background:conic-gradient(var(--ring) var(--fill),color-mix(in srgb,currentColor 17%,transparent) 0);mask:radial-gradient(circle,transparent 45%,black 49%)}
       .countdown,.window,.stamp{opacity:.78}.stamp,.evidence{border-top:1px solid color-mix(in srgb,currentColor 13%,transparent);margin-top:8px;padding-top:6px}
       .stamp{font-size:11px}.evidence{display:block;font-size:11px;overflow-wrap:anywhere}.stage{margin-top:5px;font-size:12px;font-weight:600}
-      .cache{padding-bottom:7px;border-bottom:1px solid color-mix(in srgb,currentColor 13%,transparent)}
+      .cache{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding-bottom:7px;border-bottom:1px solid color-mix(in srgb,currentColor 13%,transparent)}
+      .cache-scope{display:none;font-size:11px;font-weight:400;opacity:.76;white-space:nowrap}
+      @media (min-width:325px){.cache:has(~ .breakdown > .ctx-entry) .cache-scope{display:inline}}
       [popover]:has(> .speed-grid){width:min(276px,96vw)}
       .speed-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:12px;padding:3px 0 2px}
       .turn-output{display:flex;align-items:baseline;justify-content:space-between;gap:14px;margin-top:7px;font-size:12px}
