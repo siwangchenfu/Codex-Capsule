@@ -45,39 +45,62 @@ export function item(s,o){
   }
 }
 const block=1024*1024,limit=64*block;
-const emptyHistory=()=>({last:null,changes:[],compaction:null});
+const emptyHistory=()=>({last:null,changes:[],compaction:null,turn:null,previousTurnUsed:null});
 const compactedHeader=/^\{"timestamp":"([^"\n]{8,40})",(?:"ordinal":\d+,)?"type":"compacted","payload":/;
 function markCompaction(history,at){
   if(!Number.isFinite(at))return;
   const previous=history.compaction;
   if(previous?.after===null&&Math.abs(at-previous.at)<=1000)return;
   history.compaction={at,before:previous?.after===null?null:history.last?.used??null,after:null};
+  if(history.turn){
+    history.turn.compacted=true;
+    history.turn.used=null;
+  }
+}
+function recordCompactionHeader(history,prefix){
+  if(!prefix.includes('"compacted"'))return false;
+  const match=compactedHeader.exec(prefix.toString('latin1'));
+  if(!match)return false;
+  markCompaction(history,Date.parse(match[1]));
+  return true;
 }
 function recordHistory(history,line,id){
   const prefix=line.subarray(0,180);
-  if(prefix.includes('"compacted"')){
-    const match=compactedHeader.exec(prefix.toString('latin1'));
-    if(match){markCompaction(history,Date.parse(match[1]));return}
-  }
+  if(recordCompactionHeader(history,prefix))return;
   if(!prefix.includes('"event_msg"')||
     (!prefix.includes('"token_count"')&&!prefix.includes('"thread_rolled_back"')&&
-      !prefix.includes('"context_compacted"')&&!prefix.includes('"thread_compacted"')))return;
+      !prefix.includes('"context_compacted"')&&!prefix.includes('"thread_compacted"')&&
+      !prefix.includes('"task_started"')&&!prefix.includes('"task_complete"')&&!prefix.includes('"turn_aborted"')))return;
   let record;
   try{record=JSON.parse(line.toString())}catch{return}
   const event=record?.payload,at=Date.parse(record?.timestamp);
   if(record?.type!=='event_msg'||!event||(id&&event.thread_id&&event.thread_id!==id)||!Number.isFinite(at))return;
   if(event.type==='thread_rolled_back'){Object.assign(history,emptyHistory());return}
+  const turn=history.turn,turnId=event.turn_id??null;
+  if(event.type==='task_started'){
+    if(!turn||turn.id!==turnId||turnId===null)history.turn={id:turnId,used:null,compacted:false};
+    return;
+  }
+  if(turn?.id&&turnId&&turn.id!==turnId)return;
   if(event.type==='context_compacted'||event.type==='thread_compacted'){markCompaction(history,at);return}
+  if(event.type==='turn_aborted'){history.turn=null;return}
+  if(event.type==='task_complete'){
+    if(!turn)return;
+    const {used,compacted}=turn;
+    const delta=used==null||history.previousTurnUsed==null?null:used-history.previousTurnUsed;
+    history.changes.push({at,used,delta,compacted});
+    if(history.changes.length>4)history.changes.shift();
+    history.previousTurnUsed=used;
+    history.turn=null;
+    return;
+  }
   if(event.type!=='token_count')return;
   // A compaction report can have zero input and output but a real total.
   const used=event.info?.last_token_usage?.total_tokens;
   if(!Number.isSafeInteger(used)||used<=0)return;
   if(history.compaction?.after===null)history.compaction.after=used;
-  if(history.last&&used!==history.last.used){
-    history.changes.push({at,used,delta:used-history.last.used});
-    if(history.changes.length>4)history.changes.shift();
-  }
   history.last={at,used};
+  if(turn)turn.used=used;
 }
 
 // The composition scan starts at the latest checkpoint. Read a bounded
@@ -91,10 +114,14 @@ async function readHistoryBefore(fd,offset,history,id){
     startsMidLine=bytesRead!==1||buf[0]!==10;
   }
   const cursor={partial:Buffer.alloc(0),skip:startsMidLine};
+  const recordLargeLine=(start,part)=>{
+    const prefix=start.length>=180?start.subarray(0,180):Buffer.concat([start,part.subarray(0,180-start.length)]);
+    recordCompactionHeader(history,prefix);
+  };
   while(pos<offset){
     const {bytesRead}=await fd.read(buf,0,Math.min(buf.length,offset-pos),pos);
     if(!bytesRead)break;
-    consumeLines(cursor,buf.subarray(0,bytesRead),64*1024,line=>recordHistory(history,line,id));
+    consumeLines(cursor,buf.subarray(0,bytesRead),64*1024,line=>recordHistory(history,line,id),recordLargeLine);
     pos+=bytesRead;
   }
 }
@@ -137,10 +164,10 @@ export async function scanContent(file,prev,id){
         else chunks.push(buf.subarray(at,end));
         if(nl<0)break;
         const prefix=header.subarray(0,Math.min(length,header.length));
-        if(oversize){s=empty();s.partial=true}
+        if(oversize){s=empty();s.partial=true;recordCompactionHeader(history,prefix)}
         else{
           const line=chunks.length===1?chunks[0]:Buffer.concat(chunks,length);
-          if(prefix.includes('"event_msg"'))recordHistory(history,line,id);
+          recordHistory(history,line,id);
           try{
             if(prefix.includes('"type":"compacted"')){
               const o=JSON.parse(line).payload;s=empty();
@@ -149,10 +176,6 @@ export async function scanContent(file,prev,id){
             }else if(prefix.includes('"type":"response_item"'))item(s,JSON.parse(line).payload);
             else if(prefix.includes('"type":"thread_rolled_back"')){s=empty();s.partial=true}
           }catch{s.partial=true}
-        }
-        if(prefix.includes('"compacted"')){
-          const compact=compactedHeader.exec(prefix.toString('latin1'));
-          if(compact)markCompaction(history,Date.parse(compact[1]));
         }
         offset=cursor+end+1;at=end+1;chunks=[];length=0;oversize=false;
       }

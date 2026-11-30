@@ -296,30 +296,52 @@ test('balance preserves the reported amount and unit; no credits or unknown amou
   assert.equal(quotaView({credits:{hasCredits:false,balance:'0'}}).balance,null);
   assert.equal(quotaView({credits:{has_credits:true,balance:null}}).balance,null);
 });
-test('context history pairs compaction with actual before and after usage and keeps only four changes',async t=>{
+test('context history records completed turns once and identifies compaction within a turn',async t=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'capsule-context-history-')),file=path.join(dir,'log.jsonl');
   t.after(()=>fs.rm(dir,{recursive:true,force:true}));
   const id='a0000000-0000-4000-8000-000000000001';
   const at=n=>new Date(1700000000000+n*1000).toISOString();
   const row=(n,type,payload)=>JSON.stringify({timestamp:at(n),ordinal:n,type,payload})+'\n';
-  const usage=(n,used,owner=id,input=used)=>row(n,'event_msg',{type:'token_count',thread_id:owner,
-    info:{last_token_usage:{input_tokens:input,total_tokens:used},model_context_window:516800}});
-  await fs.writeFile(file,usage(1,460000)+row(2,'compacted',{replacement_history:[]}));
+  const event=(n,type,turn_id)=>row(n,'event_msg',{type,turn_id,thread_id:id});
+  const start=(n,turn)=>event(n,'task_started',turn),finish=(n,turn)=>event(n,'task_complete',turn);
+  const usage=(n,used,extra={})=>row(n,'event_msg',{type:'token_count',thread_id:id,
+    info:{last_token_usage:{input_tokens:0,total_tokens:used},model_context_window:516800},...extra});
+  const checkpoint=(n,message='')=>row(n,'compacted',{message,replacement_history:[]});
+  await fs.writeFile(file,start(1,'base')+usage(2,460000)+finish(3,'base')+
+    start(4,'compress')+usage(5,470000)+checkpoint(6,'a'.repeat(130000)));
   const first=await scanContent(file,undefined,id);
-  assert.deepEqual(first.stats.history.compaction,{at:Date.parse(at(2)),before:460000,after:null});
-  await fs.appendFile(file,usage(3,17000,'foreign')+usage(4,104491,id,0)+usage(5,110000)+usage(6,110000)+
-    usage(7,113000)+usage(8,112000)+usage(9,118000));
-  const next=await scanContent(file,first,id);
+  assert.deepEqual(first.stats.history.compaction,{at:Date.parse(at(6)),before:470000,after:null});
+  assert.deepEqual(first.stats.history.changes,[{at:Date.parse(at(3)),used:460000,delta:null,compacted:false}]);
+
+  await fs.appendFile(file,event(6,'context_compacted','compress')+usage(7,17000,{thread_id:'other'})+
+    usage(8,104491)+start(9,'compress')+usage(10,110000)+usage(11,700000,{turn_id:'other'})+finish(12,'other'));
+  const running=await scanContent(file,first,id);
+  assert.deepEqual(running.stats.history.changes,first.stats.history.changes);
+  assert.deepEqual(running.stats.history.compaction,{at:Date.parse(at(6)),before:470000,after:104491});
+
+  await fs.appendFile(file,finish(13,'compress')+finish(14,'compress')+start(15,'equal')+usage(16,110000)+finish(17,'equal')+
+    start(18,'aborted')+usage(19,111000)+event(20,'turn_aborted','aborted')+finish(21,'aborted')+
+    start(22,'normal')+usage(23,112000)+finish(24,'normal')+
+    start(25,'second-compaction')+usage(26,120000)+checkpoint(27)+finish(28,'second-compaction'));
+  const next=await scanContent(file,running,id);
   const cold=await scanContent(file,undefined,id);
   assert.deepEqual(next.stats.history,cold.stats.history);
-  assert.deepEqual(next.stats.history.compaction,{at:Date.parse(at(2)),before:460000,after:104491});
-  assert.deepEqual(next.stats.history.changes.map(x=>x.delta),[5509,3000,-1000,6000]);
-  assert.equal(next.stats.history.changes.at(-1).used,118000);
-  await fs.appendFile(file,row(10,'event_msg',{type:'thread_rolled_back',thread_id:id})+
-    row(11,'compacted',{replacement_history:[]})+usage(12,121000));
+  assert.deepEqual(next.stats.history.compaction,{at:Date.parse(at(27)),before:120000,after:null});
+  assert.deepEqual(next.stats.history.changes,[
+    {at:Date.parse(at(13)),used:110000,delta:-350000,compacted:true},
+    {at:Date.parse(at(17)),used:110000,delta:0,compacted:false},
+    {at:Date.parse(at(24)),used:112000,delta:2000,compacted:false},
+    {at:Date.parse(at(28)),used:null,delta:null,compacted:true}
+  ]);
+  const compressed=file+'.zst';
+  await fs.writeFile(compressed,zlib.zstdCompressSync(await fs.readFile(file)));
+  assert.deepEqual((await scanContent(compressed,undefined,id)).stats.history,next.stats.history);
+
+  await fs.appendFile(file,event(29,'thread_rolled_back')+checkpoint(30)+usage(31,121000)+
+    start(32,'after-rollback')+usage(33,122000)+finish(34,'after-rollback'));
   const reset=await scanContent(file,next,id);
-  assert.deepEqual(reset.stats.history.compaction,{at:Date.parse(at(11)),before:null,after:121000});
-  assert.deepEqual(reset.stats.history.changes,[]);
+  assert.deepEqual(reset.stats.history.compaction,{at:Date.parse(at(30)),before:null,after:121000});
+  assert.deepEqual(reset.stats.history.changes,[{at:Date.parse(at(34)),used:122000,delta:null,compacted:false}]);
 });
 test('content counts the last checkpoint, images once and appended records only',async()=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'capsule-content-')),file=path.join(dir,'log.jsonl');

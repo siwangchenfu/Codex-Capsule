@@ -151,7 +151,7 @@
       event.preventDefault();contextHistoryOpen=!details.open;details.open=contextHistoryOpen;place();
     };
     details.append(toggle);
-    const signed=n=>n===0?'0K':(n>0?'+':'−')+kilo(Math.abs(n));
+    const signed=n=>n==null?'—':n===0?'0K':(n>0?'+':'−')+kilo(Math.abs(n));
     const row=(label,value)=>{
       const pair=element('div','history-row');
       pair.append(element('span','',label),element('span','',value));return pair;
@@ -163,11 +163,11 @@
       comparison.title='按压缩前后最近的上下文用量记录比较。— 表示缺少该侧记录。';
       details.append(comparison);
     }
-    details.append(element('div','history-label','最近用量变化'));
-    if(!history.changes.length)details.append(element('div','history-row','暂无变化记录'));
+    details.append(element('div','history-label','最近四轮用量变化'));
+    if(!history.changes.length)details.append(element('div','history-row','暂无已完成轮次'));
     for(const change of [...history.changes].reverse()){
       const time=new Date(change.at).toLocaleTimeString('zh-CN',{hour12:false});
-      details.append(row(time,kilo(change.used)+' · '+signed(change.delta)));
+      details.append(row(time+(change.compacted?' · 已压缩':''),kilo(change.used)+' · '+signed(change.delta)));
     }
     pop.append(details);
     if(restoreFocus)toggle.focus({preventScroll:true});

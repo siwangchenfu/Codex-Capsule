@@ -31,13 +31,14 @@ export async function readCompressedTranscript(fd,size,consume){
 
 // Copy only a trailing record that must survive the next read. Completed
 // records can be passed directly as views into the current chunk.
-export function consumeLines(cursor,buffer,maxLine,accept){
+export function consumeLines(cursor,buffer,maxLine,accept,acceptOversize){
   let pos=0;
   while(pos<buffer.length){
     const nl=buffer.indexOf(10,pos),end=nl<0?buffer.length:nl;
     if(!cursor.skip){
       const part=buffer.subarray(pos,end);
       if(cursor.partial.length+part.length>maxLine){
+        acceptOversize?.(cursor.partial,part);
         cursor.skip=true;
         cursor.partial=Buffer.alloc(0);
       }else{
