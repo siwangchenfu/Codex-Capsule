@@ -175,11 +175,11 @@
     if(active==='speed'){
       pop.append(element('strong','heading panel-title',panels.speed));
       const hint={
-        message:'从发出消息到首段助手正文开始，含进度回复。',
-        summary:'从发出消息到首段可见思考摘要，按日志片段起点估算。',
-        summaryDelta:'从发出消息到界面收到第一段非空思考摘要。',
-        screen:'从发出消息到界面首次采样到助手正文。',
-        official:'缺少可见响应的时间，采用 Codex 记录的首 Token 耗时。'
+        message:'发出消息到首段正文，含进度回复。',
+        summary:'发出消息到首段思考摘要（日志估算）。',
+        summaryDelta:'发出消息到首段思考摘要显示。',
+        screen:'发出消息到界面首次读到正文。',
+        official:'采用 Codex 记录的首 Token 耗时。'
       }[v.ttftSource];
       if(hint)pop.append(element('div','stat-label speed-hint',hint));
       const grid=element('div','speed-grid');
@@ -208,12 +208,13 @@
         const breakdown=element('div','input-breakdown','未缓存 '+num(v.turnInput-v.turnCachedInput)+' · 缓存 '+num(v.turnCachedInput));
         if(v.turnCacheRate!=null)breakdown.append(element('span','',' · 缓存命中'+num(v.turnCacheRate)+'%'));
         pop.append(breakdown);
+      }else if(v.inputWarning){
+        pop.append(element('div','input-warning',v.inputWarning));
       }
       const total=element('div','turn-output');
       total.append(element('span','','本轮累计输出'),element('b','',v.turnOutput==null?'待记录':num(v.turnOutput)+' tokens'));
       total.title=s?.kind==='family'?'主对话和归属本轮的子代理已记录输出之和。合计均速按本轮实际经过时间计算，每 3 秒刷新。':'当前聊天本轮各次模型请求已记录的输出，含工具调用与推理；每次用量落盘后更新。';
       pop.append(total,element('div','stamp',caption));
-      if(v.inputWarning)pop.append(element('div','input-warning',v.inputWarning));
       return;
     }else if(active==='context'){
       if(!c){pop.append(element('strong','heading',panels.context),element('div','stamp','等待本聊天的用量记录'));return}
@@ -361,27 +362,27 @@
       button[data-phase="retry"]{--ink:#d9a44d;color:var(--ink);background:color-mix(in srgb,#d9a44d 12%,transparent)}
       [popover]{min-width:min(208px,90vw);max-width:min(330px,96vw);border-radius:13px;padding:12px 15px;background:color-mix(in srgb,var(--color-background-elevated,Canvas) 93%,transparent);backdrop-filter:blur(14px);line-height:1.55;font-size:13px}
       .heading{display:block;font-weight:650;font-size:15px;margin-bottom:6px}
-      .quota-list{display:grid;grid-template-columns:max-content max-content 13px auto;column-gap:7px;justify-content:start}
+      .quota-list{display:grid;grid-template-columns:max-content max-content 13px minmax(0,1fr);column-gap:7px}
       .quota-row{display:grid;grid-template-columns:subgrid;grid-column:1/-1;align-items:center;min-height:25px;font-variant-numeric:tabular-nums}
       .percent{text-align:right}.meter{width:13px;height:13px;border-radius:50%;background:conic-gradient(var(--ring) var(--fill),color-mix(in srgb,currentColor 17%,transparent) 0);mask:radial-gradient(circle,transparent 45%,black 49%)}
-      .countdown,.window,.stamp{opacity:.78}.stamp,.evidence{border-top:1px solid color-mix(in srgb,currentColor 13%,transparent);margin-top:8px;padding-top:6px}
+      .countdown{text-align:end}.countdown,.window,.stamp{opacity:.78}.stamp,.evidence{border-top:1px solid color-mix(in srgb,currentColor 13%,transparent);margin-top:8px;padding-top:6px}
       .stamp{font-size:11px}.evidence{display:block;font-size:11px;overflow-wrap:anywhere}.stage{margin-top:5px;font-size:12px;font-weight:600}
       .cache{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding-bottom:7px;border-bottom:1px solid color-mix(in srgb,currentColor 13%,transparent)}
       .cache-scope{display:none;font-size:11px;font-weight:400;opacity:.76;white-space:nowrap}
       @media (min-width:325px){.cache:has(~ .breakdown > .ctx-entry) .cache-scope{display:inline}}
-      [popover]:has(> .speed-grid){width:min(276px,96vw)}
-      .speed-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:12px;padding:3px 0 2px}
+      [popover]:has(> .speed-grid){width:min(276px,96vw);height:230px}
+      .speed-grid{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:12px;padding:3px 0 2px}
       .turn-output{display:flex;align-items:baseline;justify-content:space-between;gap:14px;margin-top:7px;font-size:12px}
       .turn-output b{font-variant-numeric:tabular-nums}
       .input-breakdown,.input-warning{font-size:11px;line-height:1.45;margin-top:3px}
       .input-breakdown{opacity:.8}
       .input-breakdown span{white-space:nowrap}
-      .input-warning{color:var(--text-warning,#c98930);margin-top:6px}
+      .input-warning{color:var(--text-warning,#c98930)}
       .speed-stat,.ctx-entry{border-inline-start:2px solid var(--part);padding-inline-start:7px}
       .stat-label,.unit{font-size:11px;opacity:.76}.speed-value{display:flex;align-items:baseline;flex-wrap:wrap;gap:0 4px;font-variant-numeric:tabular-nums}
       .speed-value b{font-size:18px;line-height:1.35;font-weight:650}.panel-title{margin-bottom:8px}
       .panel-title:has(+.speed-hint){margin-bottom:2px}.speed-hint{margin-bottom:8px}
-      [popover]{max-height:calc(100vh - 35px);overflow-y:auto}
+      [popover]{max-height:calc(100vh - 35px);overflow-y:auto;scrollbar-width:none}
       .composition-title{display:block;margin:10px 0 6px;font-size:13px}
       [popover]:has(> .breakdown > .ctx-entry){width:min(312px,96vw)}
       .breakdown{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,12.7em),1fr));row-gap:7px;font-size:11px}
