@@ -530,7 +530,7 @@ export class LocalMetrics {
       speed=entry.toolDisplay;
     }else if(entry)entry.toolDisplay=null;
     const failure=s.failure && (!retry||s.failure.at>=retry.at||s.failure.phase==='failed')?s.failure:retry;
-    const composition=wantContent?await this.content.get(this.entries.get(id)?.file):null;
+    const composition=wantContent?await this.content.get(entry?.file,id):null;
     const agents=await this.agentTotals(id,s,entry);
     const ownInput=s.turnInput??null,agentInput=agents?.input??null;
     const turnInput=ownInput==null&&agentInput==null?null:(ownInput??0)+(agentInput??0);

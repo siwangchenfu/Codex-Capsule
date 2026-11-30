@@ -296,6 +296,31 @@ test('balance preserves the reported amount and unit; no credits or unknown amou
   assert.equal(quotaView({credits:{hasCredits:false,balance:'0'}}).balance,null);
   assert.equal(quotaView({credits:{has_credits:true,balance:null}}).balance,null);
 });
+test('context history pairs compaction with actual before and after usage and keeps only four changes',async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'capsule-context-history-')),file=path.join(dir,'log.jsonl');
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const id='a0000000-0000-4000-8000-000000000001';
+  const at=n=>new Date(1700000000000+n*1000).toISOString();
+  const row=(n,type,payload)=>JSON.stringify({timestamp:at(n),ordinal:n,type,payload})+'\n';
+  const usage=(n,used,owner=id,input=used)=>row(n,'event_msg',{type:'token_count',thread_id:owner,
+    info:{last_token_usage:{input_tokens:input,total_tokens:used},model_context_window:516800}});
+  await fs.writeFile(file,usage(1,460000)+row(2,'compacted',{replacement_history:[]}));
+  const first=await scanContent(file,undefined,id);
+  assert.deepEqual(first.stats.history.compaction,{at:Date.parse(at(2)),before:460000,after:null});
+  await fs.appendFile(file,usage(3,17000,'foreign')+usage(4,104491,id,0)+usage(5,110000)+usage(6,110000)+
+    usage(7,113000)+usage(8,112000)+usage(9,118000));
+  const next=await scanContent(file,first,id);
+  const cold=await scanContent(file,undefined,id);
+  assert.deepEqual(next.stats.history,cold.stats.history);
+  assert.deepEqual(next.stats.history.compaction,{at:Date.parse(at(2)),before:460000,after:104491});
+  assert.deepEqual(next.stats.history.changes.map(x=>x.delta),[5509,3000,-1000,6000]);
+  assert.equal(next.stats.history.changes.at(-1).used,118000);
+  await fs.appendFile(file,row(10,'event_msg',{type:'thread_rolled_back',thread_id:id})+
+    row(11,'compacted',{replacement_history:[]})+usage(12,121000));
+  const reset=await scanContent(file,next,id);
+  assert.deepEqual(reset.stats.history.compaction,{at:Date.parse(at(11)),before:null,after:121000});
+  assert.deepEqual(reset.stats.history.changes,[]);
+});
 test('content counts the last checkpoint, images once and appended records only',async()=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'capsule-content-')),file=path.join(dir,'log.jsonl');
   const msg=(role,content)=>({type:'message',role,content});

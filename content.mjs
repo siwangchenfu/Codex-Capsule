@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import {isMainThread,parentPort,Worker} from 'node:worker_threads';
 import {createRequire} from 'node:module';
-import {canResume,fileVersion,isCompressedTranscript,readCompressedTranscript,sameVersion} from './transcript.mjs';
+import {canResume,consumeLines,fileVersion,isCompressedTranscript,readCompressedTranscript,sameVersion} from './transcript.mjs';
 
 let tokenizer;
 const require=createRequire(import.meta.url);
@@ -45,6 +45,59 @@ export function item(s,o){
   }
 }
 const block=1024*1024,limit=64*block;
+const emptyHistory=()=>({last:null,changes:[],compaction:null});
+const compactedHeader=/^\{"timestamp":"([^"\n]{8,40})",(?:"ordinal":\d+,)?"type":"compacted","payload":/;
+function markCompaction(history,at){
+  if(!Number.isFinite(at))return;
+  const previous=history.compaction;
+  if(previous?.after===null&&Math.abs(at-previous.at)<=1000)return;
+  history.compaction={at,before:previous?.after===null?null:history.last?.used??null,after:null};
+}
+function recordHistory(history,line,id){
+  const prefix=line.subarray(0,180);
+  if(prefix.includes('"compacted"')){
+    const match=compactedHeader.exec(prefix.toString('latin1'));
+    if(match){markCompaction(history,Date.parse(match[1]));return}
+  }
+  if(!prefix.includes('"event_msg"')||
+    (!prefix.includes('"token_count"')&&!prefix.includes('"thread_rolled_back"')&&
+      !prefix.includes('"context_compacted"')&&!prefix.includes('"thread_compacted"')))return;
+  let record;
+  try{record=JSON.parse(line.toString())}catch{return}
+  const event=record?.payload,at=Date.parse(record?.timestamp);
+  if(record?.type!=='event_msg'||!event||(id&&event.thread_id&&event.thread_id!==id)||!Number.isFinite(at))return;
+  if(event.type==='thread_rolled_back'){Object.assign(history,emptyHistory());return}
+  if(event.type==='context_compacted'||event.type==='thread_compacted'){markCompaction(history,at);return}
+  if(event.type!=='token_count')return;
+  // A compaction report can have zero input and output but a real total.
+  const used=event.info?.last_token_usage?.total_tokens;
+  if(!Number.isSafeInteger(used)||used<=0)return;
+  if(history.compaction?.after===null)history.compaction.after=used;
+  if(history.last&&used!==history.last.used){
+    history.changes.push({at,used,delta:used-history.last.used});
+    if(history.changes.length>4)history.changes.shift();
+  }
+  history.last={at,used};
+}
+
+// The composition scan starts at the latest checkpoint. Read a bounded
+// portion immediately before it to recover comparable usage snapshots.
+async function readHistoryBefore(fd,offset,history,id){
+  let pos=Math.max(0,offset-4*block);
+  const buf=Buffer.allocUnsafe(Math.min(256*1024,offset-pos));
+  let startsMidLine=false;
+  if(pos>0){
+    const {bytesRead}=await fd.read(buf,0,1,pos-1);
+    startsMidLine=bytesRead!==1||buf[0]!==10;
+  }
+  const cursor={partial:Buffer.alloc(0),skip:startsMidLine};
+  while(pos<offset){
+    const {bytesRead}=await fd.read(buf,0,Math.min(buf.length,offset-pos),pos);
+    if(!bytesRead)break;
+    consumeLines(cursor,buf.subarray(0,bytesRead),64*1024,line=>recordHistory(history,line,id));
+    pos+=bytesRead;
+  }
+}
 // Find the latest replacement checkpoint without parsing all previous turns.
 async function checkpoint(fd,size){
   let following=Buffer.alloc(0);
@@ -61,7 +114,7 @@ async function checkpoint(fd,size){
   }
   return 0;
 }
-export async function scanContent(file,prev){
+export async function scanContent(file,prev,id){
   const fd=await fs.open(file,'r');
   try{
     const version=fileVersion(await fd.stat());
@@ -70,19 +123,24 @@ export async function scanContent(file,prev){
     const resume=!compressed&&canResume(prev?.version,version)&&prev.offset<=version.size;
     let offset=resume?prev.offset:compressed?0:await checkpoint(fd,version.size);
     let s=resume?structuredClone(prev.stats):empty();
+    const history=s.history??emptyHistory();
+    if(!resume&&!compressed&&offset>0)await readHistoryBefore(fd,offset,history,id);
     let cursor=offset,chunks=[],length=0,oversize=false;
+    const header=Buffer.allocUnsafe(180);
     const consume=buf=>{
       const n=buf.length;
       for(let at=0;at<n;){
         const nl=buf.subarray(at,n).indexOf(10),end=nl<0?n:at+nl;
+        if(length<header.length)buf.copy(header,length,at,Math.min(end,at+header.length-length));
         length+=end-at;
         if(length>limit){oversize=true;chunks=[]}
         else chunks.push(buf.subarray(at,end));
         if(nl<0)break;
+        const prefix=header.subarray(0,Math.min(length,header.length));
         if(oversize){s=empty();s.partial=true}
         else{
           const line=chunks.length===1?chunks[0]:Buffer.concat(chunks,length);
-          const prefix=line.subarray(0,180).toString();
+          if(prefix.includes('"event_msg"'))recordHistory(history,line,id);
           try{
             if(prefix.includes('"type":"compacted"')){
               const o=JSON.parse(line).payload;s=empty();
@@ -91,6 +149,10 @@ export async function scanContent(file,prev){
             }else if(prefix.includes('"type":"response_item"'))item(s,JSON.parse(line).payload);
             else if(prefix.includes('"type":"thread_rolled_back"')){s=empty();s.partial=true}
           }catch{s.partial=true}
+        }
+        if(prefix.includes('"compacted"')){
+          const compact=compactedHeader.exec(prefix.toString('latin1'));
+          if(compact)markCompaction(history,Date.parse(compact[1]));
         }
         offset=cursor+end+1;at=end+1;chunks=[];length=0;oversize=false;
       }
@@ -102,19 +164,19 @@ export async function scanContent(file,prev){
       const {bytesRead}=await fd.read(buf,0,buf.length,cursor);if(!bytesRead)break;
       consume(buf.subarray(0,bytesRead));
     }
-    return {offset,version,stats:s};
+    return {offset,version,stats:{...s,history}};
   }finally{await fd.close()}
 }
 if(!isMainThread){
-  parentPort.once('message',async({file,prev})=>{
-    try{parentPort.postMessage(await scanContent(file,prev))}
+  parentPort.once('message',async({file,prev,id})=>{
+    try{parentPort.postMessage(await scanContent(file,prev,id))}
     catch{parentPort.postMessage(null)}
   });
 }
 // Count on demand, off the UI and polling threads. Keep only aggregate counts.
 export class ContentReader{
   cache=new Map();pending=false;
-  async get(file){
+  async get(file,id){
     if(!file)return null;
     const stat=await fs.stat(file).catch(()=>null);if(!stat)return null;
     const version=fileVersion(stat);
@@ -130,7 +192,7 @@ export class ContentReader{
       if(this.cache.size>8)this.cache.delete(this.cache.keys().next().value);
       worker.once('message',r=>{if(r)record.result=r});
       worker.once('error',()=>{});worker.once('exit',()=>{this.pending=false});
-      worker.postMessage({file,prev:record.result});
+      worker.postMessage({file,prev:record.result,id});
     }
     return usable?prior.stats:null;
   }

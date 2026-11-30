@@ -56,6 +56,7 @@
     other:['其他文字','#c19481'],unclassified:['未归类','#999eab']
   };
   let root,footer,host,shadow,pop,observer,sizing,strip,id='',latest,active='',signature='',sizeMode='',pinned=false,hideTimer;
+  let contextHistoryOpen=false;
   const buttons={};
   let observed=null;
   let firstWatch=null;
@@ -140,11 +141,43 @@
     const value=ids.size===1?[...ids][0]:'';
     return /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)?value:'';
   }
-  function closeDetail(){clearTimeout(hideTimer);pinned=false;if(pop?.matches(':popover-open'))pop.hidePopover();active=''}
+  function closeDetail(){clearTimeout(hideTimer);pinned=false;contextHistoryOpen=false;if(pop?.matches(':popover-open'))pop.hidePopover();active=''}
   function leave(){clearTimeout(hideTimer);if(!pinned)hideTimer=setTimeout(closeDetail,140)}
+  function appendContextHistory(history,restoreFocus){
+    if(!history)return;
+    const details=element('details','context-history'),toggle=element('summary','','压缩与用量变化');
+    details.open=contextHistoryOpen;
+    toggle.onclick=event=>{
+      event.preventDefault();contextHistoryOpen=!details.open;details.open=contextHistoryOpen;place();
+    };
+    details.append(toggle);
+    const signed=n=>n===0?'0K':(n>0?'+':'−')+kilo(Math.abs(n));
+    const row=(label,value)=>{
+      const pair=element('div','history-row');
+      pair.append(element('span','',label),element('span','',value));return pair;
+    };
+    const c=history.compaction;
+    details.append(row('最近一次压缩',c?clock(c.at):'暂无记录'));
+    if(c){
+      const comparison=row(kilo(c.before)+' → '+kilo(c.after),c.before!=null&&c.after!=null?signed(c.after-c.before):'');
+      comparison.title='按压缩前后最近的上下文用量记录比较。— 表示缺少该侧记录。';
+      details.append(comparison);
+    }
+    details.append(element('div','history-label','最近用量变化'));
+    if(!history.changes.length)details.append(element('div','history-row','暂无变化记录'));
+    for(const change of [...history.changes].reverse()){
+      const time=new Date(change.at).toLocaleTimeString('zh-CN',{hour12:false});
+      details.append(row(time,kilo(change.used)+' · '+signed(change.delta)));
+    }
+    pop.append(details);
+    if(restoreFocus)toggle.focus({preventScroll:true});
+  }
   function detail(){
     if(!active)return;
     const v=latest||{},s=v.speed,c=v.context,q=v.quota;
+    const restoreHistoryFocus=shadow.activeElement?.matches('.context-history summary');
+    pop.dataset.panel=active;
+    pop.toggleAttribute('data-context-preview',active==='context'&&!pinned);
     pop.replaceChildren();
     if(active==='quota'){
       quotaMinute=Math.floor(Date.now()/60000);
@@ -180,20 +213,26 @@
         summaryDelta:'发出消息到首段思考摘要显示。',
         screen:'发出消息到界面首次读到正文。',
         official:'采用 Codex 记录的首 Token 耗时。'
-      }[v.ttftSource];
-      if(hint)pop.append(element('div','stat-label speed-hint',hint));
+      }[v.ttftSource]||'发出消息到首段可见回应。';
+      pop.append(element('div','stat-label speed-hint',hint));
+      const empty='——';
+      let response=empty;
+      if(v.ttft!=null){
+        const displayed=v.ttft>=100000?Math.round(v.ttft/1000)*1000:v.ttft;
+        response=v.ttft>999000?'999+':waitNumber(v,displayed);
+      }
       const grid=element('div','speed-grid');
       const measures=[
-        [s?.kind==='family'?'本轮合计均速':s?.kind==='toolPending'?'工具参数生成中':s?.kind==='tool'?'工具参数平均速度':s?.live?'近 3 秒速度':'片段平均速度',s?.kind==='toolPending'?num(s.ms/1000):s?speedNumber(s):'—',s?.kind==='toolPending'?'秒':s?'tokens/秒':'',buttons.speed.style.getPropertyValue('--ink')],
-        ['首次响应',v.ttft!=null?waitNumber(v,v.ttft):'—',v.ttft!=null?'秒':'','#88a9df']
+        [s?.kind==='family'?'本轮合计均速':s?.kind==='toolPending'?'工具参数生成中':s?.kind==='tool'?'工具参数平均速度':s?.live?'近 3 秒速度':'片段平均速度',s?.kind==='toolPending'?num(s.ms/1000):s?speedNumber(s):empty,s?.kind==='toolPending'?'秒':'tokens/秒',buttons.speed.style.getPropertyValue('--ink')],
+        ['首次响应',response,'秒','#88a9df']
       ];
       for(const [label,amount,unit,color] of measures){
         const col=element('div','speed-stat'),value=element('div','speed-value');
         col.style.setProperty('--part',color);
         value.append(element('b','',amount));
-        if(unit)value.append(element('span','unit',unit));
+        value.append(element('span','unit',unit));
         col.append(element('span','stat-label',label),value);
-        if(label==='首次响应')col.title=hint||'等待首段可见思考摘要或助手正文。';
+        if(label==='首次响应')col.title=hint;
         grid.append(col);
       }
       const caption=s?.kind==='family'?'主对话 '+(v.ownOutput==null?'待记录':num(v.ownOutput))+' · '+num(v.agentCount)+' 个子代理 '+num(v.agentOutput)+' tokens':
@@ -203,14 +242,15 @@
         s?'本段 '+num(s.tokens)+' tokens · 耗时 '+num(s.ms/1000)+' 秒 · '+num(s.tps)+' tokens/秒':'等待可计时的正文片段';
       const input=element('div','turn-output');
       input.append(element('span','','本轮累计输入'),element('b','',v.turnInput==null?'待记录':num(v.turnInput)+' tokens'));
-      pop.append(grid,input);
-      if(v.turnCachedInput!=null){
-        const breakdown=element('div','input-breakdown','未缓存 '+num(v.turnInput-v.turnCachedInput)+' · 缓存 '+num(v.turnCachedInput));
-        if(v.turnCacheRate!=null)breakdown.append(element('span','',' · 缓存命中'+num(v.turnCacheRate)+'%'));
-        pop.append(breakdown);
-      }else if(v.inputWarning){
-        pop.append(element('div','input-warning',v.inputWarning));
+      const cached=v.turnCachedInput;
+      const breakdown=element('div','input-breakdown','未缓存 '+(cached==null?empty:num(v.turnInput-cached))+' · 缓存 '+(cached==null?empty:num(cached)));
+      breakdown.append(element('span','',' · 缓存命中'+(v.turnCacheRate==null?empty:num(v.turnCacheRate)+'%')));
+      if(v.inputWarning){
+        const warning=element('span','input-warning',' · 记录不全');
+        warning.title=v.inputWarning;
+        breakdown.append(warning);
       }
+      pop.append(grid,input,breakdown);
       const total=element('div','turn-output');
       total.append(element('span','','本轮累计输出'),element('b','',v.turnOutput==null?'待记录':num(v.turnOutput)+' tokens'));
       total.title=s?.kind==='family'?'主对话和归属本轮的子代理已记录输出之和。合计均速按本轮实际经过时间计算，每 3 秒刷新。':'当前聊天本轮各次模型请求已记录的输出，含工具调用与推理；每次用量落盘后更新。';
@@ -231,6 +271,7 @@
       const barLabel=num(c.percent)+'% 已用，'+remaining;
       bar.setAttribute('aria-label',barLabel);bar.title=barLabel;
       pop.append(usage,bar);
+      if(!pinned){pop.append(element('div','stat-label','左键展开详情'));return}
       const content=v.composition;
       if(!content){pop.append(element('div','stat-label','正在读取本地可识别内容…'));return}
       pop.append(element('strong','composition-title','已用内容构成'));
@@ -262,6 +303,7 @@
       pop.append(element('div','stat-label',remaining+'。文字按 o200k_base 估算。'+
         (estimated>c.used?'文字估算超过已用量，色段按各项估算占比分配。':c.used>estimated?'未归类为已用量减去可识别文字的估算差额，含图片等内容。':'')+
         (content.partial?'本地记录不完整。':'')));
+      appendContextHistory(content.history,restoreHistoryFocus);
       return;
     }
   }
@@ -275,6 +317,7 @@
     clearTimeout(hideTimer);
     if(click&&active===k&&pinned){closeDetail();return}
     if(!click&&pinned)return;
+    if(active!==k)contextHistoryOpen=false;
     pinned=click;
     active=k;detail();if(!pop.matches(':popover-open'))pop.showPopover();place();
   }
@@ -374,15 +417,17 @@
       .speed-grid{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:12px;padding:3px 0 2px}
       .turn-output{display:flex;align-items:baseline;justify-content:space-between;gap:14px;margin-top:7px;font-size:12px}
       .turn-output b{font-variant-numeric:tabular-nums}
-      .input-breakdown,.input-warning{font-size:11px;line-height:1.45;margin-top:3px}
-      .input-breakdown{opacity:.8}
+      .input-breakdown{font-size:11px;line-height:1.45;margin-top:3px;opacity:.8}
       .input-breakdown span{white-space:nowrap}
       .input-warning{color:var(--text-warning,#c98930)}
       .speed-stat,.ctx-entry{border-inline-start:2px solid var(--part);padding-inline-start:7px}
       .stat-label,.unit{font-size:11px;opacity:.76}.speed-value{display:flex;align-items:baseline;flex-wrap:wrap;gap:0 4px;font-variant-numeric:tabular-nums}
-      .speed-value b{font-size:18px;line-height:1.35;font-weight:650}.panel-title{margin-bottom:8px}
-      .panel-title:has(+.speed-hint){margin-bottom:2px}.speed-hint{margin-bottom:8px}
+      .speed-value b{font-size:18px;line-height:1.35;font-weight:650}
+      .speed-stat:last-child{text-align:right}.speed-stat:last-child .speed-value{justify-content:flex-end;flex-wrap:nowrap;white-space:nowrap}
+      .panel-title{margin-bottom:2px}.speed-hint{margin-bottom:8px}
       [popover]{max-height:calc(100vh - 35px);overflow-y:auto;scrollbar-width:none}
+      [popover][data-panel="context"]{width:min(240px,96vw)}
+      [popover][data-context-preview]{cursor:pointer}
       .composition-title{display:block;margin:10px 0 6px;font-size:13px}
       [popover]:has(> .breakdown > .ctx-entry){width:min(312px,96vw)}
       .breakdown{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,12.7em),1fr));row-gap:7px;font-size:11px}
@@ -392,6 +437,10 @@
       .ctx-usage{display:flex;justify-content:space-between;gap:16px;font-variant-numeric:tabular-nums}.ctx-usage span{opacity:.8}
       .ctx-bar{display:flex;overflow:hidden;height:7px;border-radius:5px;background:color-mix(in srgb,currentColor 12%,transparent);margin:8px 0 10px}
       .ctx-fill{display:flex;background:#82a6d9}.ctx-fill > span{flex-basis:0;min-width:0}
+      .context-history{margin-top:5px;padding-top:4px;border-top:1px solid color-mix(in srgb,currentColor 13%,transparent);font-size:11px}
+      .context-history summary{cursor:pointer;font-weight:550}
+      .history-label{margin-top:5px;font-weight:550}
+      .history-row{display:flex;justify-content:space-between;gap:8px;padding-top:2px;font-variant-numeric:tabular-nums}
     `;
     strip=document.createElement('div');strip.className='strip';strip.setAttribute('role','group');strip.setAttribute('aria-label','Codex Capsule');
     for(const [k,label] of Object.entries(panels)){
@@ -402,7 +451,8 @@
     }
     pop=document.createElement('div');pop.popover='auto';pop.setAttribute('role','status');
     pop.onpointerenter=()=>clearTimeout(hideTimer);pop.onpointerleave=leave;
-    const ownPop=pop;pop.addEventListener('toggle',()=>{if(pop===ownPop&&!pop.matches(':popover-open')){active='';pinned=false}});
+    pop.onclick=event=>{if(event.button===0&&active==='context'&&!pinned)show('context',true)};
+    const ownPop=pop;pop.addEventListener('toggle',()=>{if(pop===ownPop&&!pop.matches(':popover-open')){active='';pinned=false;contextHistoryOpen=false}});
     const leading=f.querySelector('[data-composer-leading-controls]')?.firstElementChild;
     if(!leading)return;
     shadow.append(style,strip,pop);leading.append(host);id='';signature='';draw(null);
@@ -461,7 +511,7 @@
       if(at>=sentAt&&(body==null||at-sentAt<body))return {ms:at-sentAt,source:'summaryDelta'};
       return body==null?null:{ms:body,source:'screen'};
     },
-    wantsContent(){return active==='context'&&pop?.matches(':popover-open')},
+    wantsContent(){return active==='context'&&pinned&&pop?.matches(':popover-open')},
     current(){if(document.hidden)return null;return sync()},
     apply(expected,value){
       if(!expected||sync()!==expected)return false;
