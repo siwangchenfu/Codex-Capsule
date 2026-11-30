@@ -35,18 +35,33 @@ function Invoke-CapsuleFreshStart($process,$exe,$stateDir){
             $other.Path -ieq $exe -and $other.StartTime.ToUniversalTime() -lt $born){return}}
         finally{$other.Dispose()}
     }
-    $process.Refresh()
-    if($end.IsCompleted -or $process.HasExited -or ([DateTime]::UtcNow-$born).TotalSeconds -gt 8){return}
-    if($process.MainWindowHandle -ne [IntPtr]::Zero){
-        # A visible window may already contain work. Respect its normal quit
-        # handling, including a close veto or a minimize-to-tray preference.
-        if(!$process.CloseMainWindow() -or !$process.WaitForExit(2500)){return}
-    }else{
-        $process.Kill()
-        if(!$process.WaitForExit(5000)){return}
+    # Resolve access and pin a real replacement before touching the new launch.
+    $prepared=New-CapsuleDesktopLaunch $exe $null
+    $replacementId=$prepared.Id
+    try{
+        $process.Refresh()
+        if($end.IsCompleted -or $process.HasExited -or ([DateTime]::UtcNow-$born).TotalSeconds -gt 8){return}
+        if($process.MainWindowHandle -ne [IntPtr]::Zero){
+            if(!$process.CloseMainWindow() -or !$process.WaitForExit(2500)){return}
+        }else{
+            $process.Kill()
+            if(!$process.WaitForExit(5000)){return}
+        }
+        try{[void](Start-CapsuleDesktop $exe $stateDir $null $prepared)}
+        catch{
+            $prepared.Dispose()
+            $replacement=Get-Process -Id $replacementId -ErrorAction SilentlyContinue
+            if(!$replacement -or $replacement.Path -ine $exe){
+                $plain=Open-CapsuleDesktop $exe @()
+                # Do not intercept our own ordinary recovery launch.
+                $seen["$($plain.Id)/$($plain.StartTime.ToUniversalTime().Ticks)"]=[DateTime]::UtcNow
+            }
+            throw
+        }
+        return $true
+    }finally{
+        $prepared.Dispose()
     }
-    [void](Start-CapsuleDesktop $exe $stateDir $null)
-    return $true
 }
 
 if($MyInvocation.InvocationName -ne '.'){
