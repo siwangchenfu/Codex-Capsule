@@ -201,10 +201,23 @@
         s?.kind==='tool'?'工具参数约 '+num(s.tokens)+' tokens · 生成约 '+num(s.ms/1000)+' 秒':
         s?.live?'采样 '+num(s.ms/1000)+' 秒 · 约 '+num(s.tokens)+' tokens':
         s?'本段 '+num(s.tokens)+' tokens · 耗时 '+num(s.ms/1000)+' 秒 · '+num(s.tps)+' tokens/秒':'等待可计时的正文片段';
+      const input=element('div','turn-output');
+      input.append(element('span','','本轮累计输入'),element('b','',v.turnInput==null?'待记录':num(v.turnInput)+' tokens'));
+      pop.append(grid,input);
+      if(v.turnCachedInput!=null){
+        pop.append(element('div','input-breakdown','未缓存 '+num(v.turnInput-v.turnCachedInput)+' · 缓存 '+num(v.turnCachedInput)));
+      }
+      if(v.turnEquivalentInput!=null){
+        const estimate=element('div','turn-output');
+        estimate.append(element('span','','按积分折算输入'),element('b','','≈ '+num(v.turnEquivalentInput)+' tokens'));
+        estimate.title='未缓存输入 ＋ 缓存输入 × 对应模型的 Codex 积分费率比例。仅为输入折算量。';
+        pop.append(estimate);
+      }
       const total=element('div','turn-output');
       total.append(element('span','','本轮累计输出'),element('b','',v.turnOutput==null?'待记录':num(v.turnOutput)+' tokens'));
       total.title=s?.kind==='family'?'主对话和归属本轮的子代理已记录输出之和。合计均速按本轮实际经过时间计算，每 3 秒刷新。':'当前聊天本轮各次模型请求已记录的输出，含工具调用与推理；每次用量落盘后更新。';
-      pop.append(grid,total,element('div','stamp',caption));
+      pop.append(total,element('div','stamp',caption));
+      if(v.inputWarning)pop.append(element('div','input-warning',v.inputWarning));
       return;
     }else if(active==='context'){
       if(!c){pop.append(element('strong','heading',panels.context),element('div','stamp','等待本聊天的用量记录'));return}
@@ -355,11 +368,15 @@
       .countdown,.window,.stamp{opacity:.78}.stamp,.evidence{border-top:1px solid color-mix(in srgb,currentColor 13%,transparent);margin-top:8px;padding-top:6px}
       .stamp{font-size:11px}.evidence{display:block;font-size:11px;overflow-wrap:anywhere}.stage{margin-top:5px;font-size:12px;font-weight:600}
       .cache{padding-bottom:7px;border-bottom:1px solid color-mix(in srgb,currentColor 13%,transparent)}
-      .speed-grid{display:grid;grid-template-columns:max-content max-content;gap:20px;padding:3px 0 2px}
+      [popover]:has(> .speed-grid){width:min(276px,96vw)}
+      .speed-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:12px;padding:3px 0 2px}
       .turn-output{display:flex;align-items:baseline;justify-content:space-between;gap:14px;margin-top:7px;font-size:12px}
       .turn-output b{font-variant-numeric:tabular-nums}
+      .input-breakdown,.input-warning{font-size:11px;line-height:1.45;margin-top:3px}
+      .input-breakdown{opacity:.8}
+      .input-warning{color:var(--text-warning,#c98930);margin-top:6px}
       .speed-stat,.ctx-entry{border-inline-start:2px solid var(--part);padding-inline-start:7px}
-      .stat-label,.unit{font-size:11px;opacity:.76}.speed-value{display:flex;align-items:baseline;gap:4px;font-variant-numeric:tabular-nums;white-space:nowrap}
+      .stat-label,.unit{font-size:11px;opacity:.76}.speed-value{display:flex;align-items:baseline;flex-wrap:wrap;gap:0 4px;font-variant-numeric:tabular-nums}
       .speed-value b{font-size:18px;line-height:1.35;font-weight:650}.panel-title{margin-bottom:8px}
       .panel-title:has(+.speed-hint){margin-bottom:2px}.speed-hint{margin-bottom:8px}
       [popover]{max-height:calc(100vh - 35px);overflow-y:auto}

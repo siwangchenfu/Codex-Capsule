@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import {isMainThread,parentPort,Worker} from 'node:worker_threads';
 import {createRequire} from 'node:module';
+import {canResume,fileVersion,isCompressedTranscript,readCompressedTranscript,sameVersion} from './transcript.mjs';
 
 let tokenizer;
 const require=createRequire(import.meta.url);
@@ -51,7 +52,7 @@ async function checkpoint(fd,size){
     const start=Math.max(0,end-block),buf=Buffer.alloc(end-start);
     await fd.read(buf,0,buf.length,start);
     const scan=Buffer.concat([buf,following]).toString('latin1');
-    const matches=[...scan.matchAll(/(?:^|\n)(\{"timestamp":"[^"\n]{8,40}","type":"compacted","payload":)/g)];
+    const matches=[...scan.matchAll(/(?:^|\n)(\{"timestamp":"[^"\n]{8,40}",(?:"ordinal":\d+,)?"type":"compacted","payload":)/g)];
     for(const m of matches.reverse()){
       const pos=m.index+(m[0].startsWith('\n')?1:0);
       if(pos<buf.length)return start+pos;
@@ -63,12 +64,15 @@ async function checkpoint(fd,size){
 export async function scanContent(file,prev){
   const fd=await fs.open(file,'r');
   try{
-    const stat=await fd.stat(),same=prev&&prev.ino===stat.ino&&prev.offset<=stat.size;
-    let offset=same?prev.offset:await checkpoint(fd,stat.size),s=same?prev.stats:empty();
+    const version=fileVersion(await fd.stat());
+    if(sameVersion(prev?.version,version))return prev;
+    const compressed=isCompressedTranscript(file);
+    const resume=!compressed&&canResume(prev?.version,version)&&prev.offset<=version.size;
+    let offset=resume?prev.offset:compressed?0:await checkpoint(fd,version.size);
+    let s=resume?structuredClone(prev.stats):empty();
     let cursor=offset,chunks=[],length=0,oversize=false;
-    while(cursor<stat.size){
-      const buf=Buffer.allocUnsafe(Math.min(block,stat.size-cursor));
-      const {bytesRead:n}=await fd.read(buf,0,buf.length,cursor);if(!n)break;
+    const consume=buf=>{
+      const n=buf.length;
       for(let at=0;at<n;){
         const nl=buf.subarray(at,n).indexOf(10),end=nl<0?n:at+nl;
         length+=end-at;
@@ -91,8 +95,14 @@ export async function scanContent(file,prev){
         offset=cursor+end+1;at=end+1;chunks=[];length=0;oversize=false;
       }
       cursor+=n;
+    };
+    if(compressed)await readCompressedTranscript(fd,version.size,consume);
+    else while(cursor<version.size){
+      const buf=Buffer.allocUnsafe(Math.min(block,version.size-cursor));
+      const {bytesRead}=await fd.read(buf,0,buf.length,cursor);if(!bytesRead)break;
+      consume(buf.subarray(0,bytesRead));
     }
-    return {offset,ino:stat.ino,stats:s};
+    return {offset,version,stats:s};
   }finally{await fd.close()}
 }
 if(!isMainThread){
@@ -106,17 +116,22 @@ export class ContentReader{
   cache=new Map();pending=false;
   async get(file){
     if(!file)return null;
-    const st=await fs.stat(file).catch(()=>null);if(!st)return null;
+    const stat=await fs.stat(file).catch(()=>null);if(!stat)return null;
+    const version=fileVersion(stat);
     const old=this.cache.get(file);
-    if(!this.pending&&(!old||(old.result?.offset!==st.size||old.result?.ino!==st.ino)&&Date.now()-old.checked>10000)){
+    const prior=old?.result;
+    const usable=prior&&(sameVersion(prior.version,version)||
+      (!isCompressedTranscript(file)&&canResume(prior.version,version)));
+    const needsFreshScan=!usable&&!sameVersion(old?.checkedVersion,version);
+    if(!this.pending&&!sameVersion(prior?.version,version)&&(!old||needsFreshScan||Date.now()-old.checked>10000)){
       this.pending=true;
       const worker=new Worker(new URL('./content.mjs',import.meta.url),{execArgv:[]});
-      const record={result:old?.result,checked:Date.now()};this.cache.set(file,record);
+      const record={result:usable?prior:null,checked:Date.now(),checkedVersion:version};this.cache.set(file,record);
       if(this.cache.size>8)this.cache.delete(this.cache.keys().next().value);
       worker.once('message',r=>{if(r)record.result=r});
       worker.once('error',()=>{});worker.once('exit',()=>{this.pending=false});
-      worker.postMessage({file,prev:old?.result});
+      worker.postMessage({file,prev:record.result});
     }
-    return this.cache.get(file)?.result?.stats??null;
+    return usable?prior.stats:null;
   }
 }

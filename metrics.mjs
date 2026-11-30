@@ -3,6 +3,7 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {ContentReader} from './content.mjs';
+import {canResume,consumeLines,fileVersion,isCompressedTranscript,readCompressedTranscript,sameVersion} from './transcript.mjs';
 import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url);
 
@@ -31,6 +32,43 @@ const positive = n => Number.isFinite(n) && n > 0;
 const pct = n => Math.max(0,Math.min(100,n));
 const count=n=>Number.isSafeInteger(n)&&n>=0?n:null;
 let toolTokenizer;
+
+// Codex Standard credit rate ratios (cached input divided by regular input).
+// https://learn.chatgpt.com/docs/pricing#token-rates
+const cacheCreditRate=new Map([
+  ['gpt-6.2-astra',0.05],['gpt-6.2-sol',0.05],['gpt-6.1-sol',0.05],['gpt-6.1-terra',0.05],
+  ['gpt-6-astra',0.1],['gpt-6-sol',0.1],['gpt-6-luna',0.1],
+  ['gpt-5.6-sol',0.1],['gpt-5.6-terra',0.1],['gpt-5.6-luna',0.1]
+]);
+function inputUsage(usage){
+  const input=count(usage?.input_tokens),cached=count(usage?.cached_input_tokens);
+  return {input,cached:input!=null&&cached!=null&&cached<=input?cached:null};
+}
+function equivalentInput(input,cached,rate){
+  if(input==null||cached==null||(cached>0&&rate==null))return null;
+  return input-cached+cached*(rate??0);
+}
+function trackTurnInput(state,info,inTurn){
+  const total=inputUsage(info?.total_token_usage);
+  if(total.input==null)return;
+  const prior=state.inputWatermark;
+  state.inputWatermark={...total,rate:state.cacheRate};
+  if(!inTurn)return;
+  const last=inputUsage(info?.last_token_usage);
+  const fromTotal=prior&&total.input>=prior.input;
+  const delta=fromTotal?total.input-prior.input:last.input;
+  if(delta==null)return;
+  state.turnInput=(state.turnInput??0)+delta;
+  if(delta===0)return;
+  let cached=fromTotal&&total.cached!=null&&prior.cached!=null?total.cached-prior.cached:null;
+  if(cached==null||cached<0||cached>delta)cached=delta===last.input?last.cached:null;
+  if(cached==null)state.incompleteCache=true;
+  else state.turnCachedInput=(state.turnCachedInput??0)+cached;
+  const rate=fromTotal&&delta!==last.input&&prior.rate!==state.cacheRate?undefined:state.cacheRate;
+  const estimate=equivalentInput(delta,cached,rate);
+  if(estimate==null)state.incompleteEquivalent=true;
+  else state.turnEquivalentInput=(state.turnEquivalentInput??0)+estimate;
+}
 
 export function contextUsage(info){
   const u=info?.last_token_usage,used=count(u?.total_tokens),max=info?.model_context_window;
@@ -86,6 +124,11 @@ export function retryDiagnostic(body,turn,at){
 }
 
 export function summarizeRecord(state, rec, id) {
+  if(rec.type==='turn_context'){
+    const p=rec.payload;
+    if(state.turn&&p?.turn_id===state.turn)state.cacheRate=cacheCreditRate.get(p.model);
+    return;
+  }
   if(rec.type==='response_item'){
     const p=rec.payload;
     if(!state.running||!state.turn||!(p?.type==='function_call'||p?.type==='custom_tool_call'))return;
@@ -111,6 +154,8 @@ export function summarizeRecord(state, rec, id) {
       if(e.turn_id&&state.turn===e.turn_id)break;
       state.turn=e.turn_id;
       state.turnOutput=null;
+      state.turnInput=null;state.turnCachedInput=null;state.turnEquivalentInput=null;
+      state.incompleteCache=false;state.incompleteEquivalent=false;state.cacheRate=undefined;
       state.speed=null;
       state.speedAt=0;state.toolCandidate=null;state.toolIds=new Set();
       state.finishedItem=null;
@@ -128,6 +173,9 @@ export function summarizeRecord(state, rec, id) {
       state.failure=explainFailure([e.message,e.additional_details??e.additionalDetails,JSON.stringify(info)].join(' '),retry===true?'retry':'failed',at);
       break;
     }
+    case 'model_rerouted':
+      if(state.turn&&(!e.turn_id||e.turn_id===state.turn))state.cacheRate=cacheCreditRate.get(e.to_model??e.toModel);
+      break;
     case 'task_complete':
       if(state.turn && e.turn_id && state.turn!==e.turn_id)return;
       state.running=false;
@@ -170,12 +218,14 @@ export function summarizeRecord(state, rec, id) {
     }
     case 'token_count': {
       if(e.turn_id&&state.turn&&e.turn_id!==state.turn)return;
+      const inTurn=!!state.turn&&(state.running||e.turn_id===state.turn);
+      trackTurnInput(state,e.info,inTurn);
       const total=count(e.info?.total_token_usage?.output_tokens);
       const last=count(e.info?.last_token_usage?.output_tokens);
       if(total!=null){
         const prior=state.outputWatermark;
         const delta=prior!=null&&total>=prior?total-prior:last;
-        if((state.running||(e.turn_id&&e.turn_id===state.turn))&&state.turn&&delta!=null){
+        if(inTurn&&delta!=null){
           state.turnOutput=(state.turnOutput??0)+delta;
         }
         state.outputWatermark=total;
@@ -213,7 +263,7 @@ const CHUNK=256*1024, MAX_LINE=512*1024, TAIL=3*1024*1024;
 // A tool result can push the beginning of the active turn out of the tail.
 // On cold reads find its boundary and the preceding usage snapshot. Inspect
 // compact JSONL headers only; giant attachment lines are skipped by consume.
-async function initialOffset(fd,size){
+async function initialOffset(fd,size,findIndexedStart){
   if(size<=TAIL)return 0;
   const normal=size-TAIL;
   let turnStart=null,next=Buffer.alloc(0);
@@ -234,24 +284,23 @@ async function initialOffset(fd,size){
         return Math.min(normal,absolute);
       }
     }
+    // Short turns usually have a start in the first chunk. Avoid a database
+    // lookup for those; skip the backscan only when the current turn is large.
+    if(end===size&&turnStart==null&&findIndexedStart){
+      const indexed=await findIndexedStart();
+      if(indexed!=null&&indexed<start){turnStart=indexed;end=indexed;continue}
+    }
     next=block.subarray(start-left,start-left+256);end=start;
   }
   return turnStart==null?normal:Math.min(normal,turnStart);
 }
 function consume(entry,buffer,id){
-  let pos=0;
-  while(pos<buffer.length){
-    const nl=buffer.indexOf(10,pos),end=nl<0?buffer.length:nl;
-    if(!entry.skip){
-      if(entry.partial.length+end-pos>MAX_LINE){entry.skip=true;entry.partial=Buffer.alloc(0)}
-      else entry.partial=Buffer.concat([entry.partial,buffer.subarray(pos,end)]);
+  consumeLines(entry,buffer,MAX_LINE,line=>{
+    const header=line.subarray(0,180);
+    if(line.includes('"event_msg"')||header.includes('"response_item"')||header.includes('"turn_context"')){
+      try{summarizeRecord(entry.state,JSON.parse(line.toString()),id)}catch{}
     }
-    if(nl<0)break;
-    if(!entry.skip && (entry.partial.includes('"event_msg"')||entry.partial.subarray(0,180).includes('"response_item"'))){
-      try{summarizeRecord(entry.state,JSON.parse(entry.partial.toString()),id)}catch{}
-    }
-    entry.partial=Buffer.alloc(0);entry.skip=false;pos=nl+1;
-  }
+  });
 }
 
 export class LocalMetrics {
@@ -260,6 +309,39 @@ export class LocalMetrics {
     this.appData=appData;
     this.entries=new Map();
     this.content=new ContentReader();
+  }
+  async historyDatabase(){
+    if(!this.historyFile){
+      const files=(await fs.readdir(this.home)).filter(n=>/^thread_history_\d+\.sqlite$/.test(n));
+      this.historyFile=files.sort((a,b)=>parseInt(b.slice(15))-parseInt(a.slice(15)))[0];
+    }
+    if(!this.historyFile)return null;
+    return new DatabaseSync(path.join(this.home,this.historyFile),{readOnly:true,timeout:100});
+  }
+  async indexedTurnStart(id,fd,size){
+    let row;
+    try{
+      const db=await this.historyDatabase();
+      if(!db)return null;
+      try{row=db.prepare(`SELECT turn_id,rollout_byte_offset AS offset FROM thread_turns
+        WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1`).get(id)}finally{db.close()}
+    }catch{this.historyFile=null;return null}
+    const offset=row?.offset;
+    if(!Number.isSafeInteger(offset)||offset<0||offset>=size||!threadId.test(row.turn_id))return null;
+    // The history index can refer to another segment. Verify the boundary
+    // against the file we actually opened before using it to skip bytes.
+    const start=Math.max(0,offset-1),first=offset-start;
+    const buf=Buffer.alloc(Math.min(4096,size-start));
+    const {bytesRead}=await fd.read(buf,0,buf.length,start);
+    if(first&&buf[0]!==10)return null;
+    const nl=buf.subarray(0,bytesRead).indexOf(10,first);
+    if(nl<0)return null;
+    try{
+      const rec=JSON.parse(buf.toString('utf8',first,nl)),event=rec.payload;
+      if(rec.type==='event_msg'&&event?.type==='task_started'&&event.turn_id===row.turn_id&&
+        (!event.thread_id||event.thread_id===id))return offset;
+    }catch{}
+    return null;
   }
   // Read only complete usage rows within the child's indexed turn boundaries.
   // The file can contain a copy of its parent's history. Check all three IDs.
@@ -271,41 +353,62 @@ export class LocalMetrics {
     if(!file)return cursor;
     const fd=await fs.open(file,'r');
     try{
-      const size=(await fd.stat()).size;
-      const end=Math.min(size,row.rollout_end_byte_offset??size);
-      if(!cursor||cursor.file!==file||end<cursor.offset){
-        cursor={file,offset:row.rollout_byte_offset,tokens:cursor?.tokens??0,at:cursor?.at??0};
-        cache.set(turn,cursor);
+      const version=fileVersion(await fd.stat()),compressed=isCompressedTranscript(file);
+      const indexedEnd=row.rollout_end_byte_offset??Infinity;
+      if(compressed&&cursor?.file===file&&sameVersion(cursor.version,version)&&cursor.indexedEnd===indexedEnd)return cursor;
+      if(compressed||cursor?.file!==file||!canResume(cursor.version,version)||indexedEnd<cursor.offset){
+        cursor={file,offset:row.rollout_byte_offset,tokens:0,at:0,input:null,cached:null,
+          partial:Buffer.alloc(0),skip:false};
       }
-      if(end<=cursor.offset)return cursor;
-      const block=Buffer.allocUnsafe(Math.min(65536,end-cursor.offset));
-      let pos=cursor.offset,partial=cursor.partial??Buffer.alloc(0),skip=cursor.skip??false;
-      while(pos<end){
-        const {bytesRead}=await fd.read(block,0,Math.min(block.length,end-pos),pos);
-        if(!bytesRead)break;
-        let i=0;
-        while(i<bytesRead){
-          const newline=block.subarray(0,bytesRead).indexOf(10,i);
-          const boundary=newline<0?bytesRead:newline;
-          if(!skip){
-            if(partial.length+boundary-i>16384)skip=true;
-            else partial=Buffer.concat([partial,block.subarray(i,boundary)]);
-          }
-          if(newline<0)break;
-          if(!skip&&partial.subarray(0,160).includes('"type":"token_usage_record"')){
-            let r;try{r=JSON.parse(partial.toString())}catch{}
-            const u=r?.payload,t=count(u?.turn_token_usage?.output_tokens);
-            if(t!=null&&u.thread_id===child&&u.turn_id===turn&&u.root_turn_id===root){
-              cursor.tokens=Math.max(cursor.tokens,t);
-              cursor.at=Math.max(cursor.at,Date.parse(r.timestamp)||0);
-            }
-          }
-          partial=Buffer.alloc(0);skip=false;i=newline+1;
+      const collect=buf=>consumeLines(cursor,buf,16384,line=>{
+        const header=line.subarray(0,160);
+        const rerouteHeader=header.includes('"event_msg"')&&header.includes('"model_rerouted"');
+        if(!header.includes('"token_usage_record"')&&!header.includes('"turn_context"')&&!rerouteHeader)return;
+        let r;try{r=JSON.parse(line.toString())}catch{}
+        const p=r?.payload;
+        if(p?.turn_id!==turn||(p.root_turn_id&&p.root_turn_id!==root)||(p.thread_id&&p.thread_id!==child))return;
+        const rerouted=r.type==='event_msg'&&p.type==='model_rerouted';
+        if(r.type==='turn_context'||rerouted){
+          const rate=cacheCreditRate.get(rerouted?(p.to_model??p.toModel):p.model);
+          if(cursor.modelSeen&&cursor.rate!==rate)cursor.mixedRates=true;
+          cursor.rate=rate;cursor.modelSeen=true;
+          return;
         }
-        pos+=bytesRead;
+        if(r.type!=='token_usage_record'||p.thread_id!==child||p.root_turn_id!==root)return;
+        const {input,cached}=inputUsage(p.turn_token_usage);
+        if(input!=null&&(cursor.input==null||input>cursor.input||(input===cursor.input&&cached!=null))){
+          cursor.input=input;cursor.cached=cached;
+        }
+        const output=count(p.turn_token_usage?.output_tokens);
+        if(output!=null){
+          cursor.tokens=Math.max(cursor.tokens,output);
+          cursor.at=Math.max(cursor.at,Date.parse(r.timestamp)||0);
+        }
+      });
+      if(compressed){
+        // Index offsets refer to decoded JSONL bytes, not to the archive.
+        let decoded=0;
+        await readCompressedTranscript(fd,version.size,buf=>{
+          const start=Math.max(cursor.offset,decoded),end=Math.min(indexedEnd,decoded+buf.length);
+          if(start<end){collect(buf.subarray(start-decoded,end-decoded));cursor.offset=end}
+          decoded+=buf.length;
+        });
+      }else{
+        const end=Math.min(version.size,indexedEnd);
+        if(end>cursor.offset){
+          const buf=Buffer.allocUnsafe(Math.min(65536,end-cursor.offset));
+          while(cursor.offset<end){
+            const {bytesRead}=await fd.read(buf,0,Math.min(buf.length,end-cursor.offset),cursor.offset);
+            if(!bytesRead)break;
+            collect(buf.subarray(0,bytesRead));
+            cursor.offset+=bytesRead;
+          }
+        }
       }
-      cursor.offset=pos;cursor.partial=partial;cursor.skip=skip;
-      cursor.done=row.rollout_end_byte_offset!=null&&pos===row.rollout_end_byte_offset&&!partial.length&&!skip;
+      cursor.version=version;
+      cursor.indexedEnd=indexedEnd;
+      cursor.done=cursor.offset===indexedEnd&&!cursor.partial.length&&!cursor.skip;
+      cache.set(turn,cursor);
       return cursor;
     }finally{await fd.close()}
   }
@@ -316,25 +419,33 @@ export class LocalMetrics {
     if(now<family.next)return family.value;
     family.next=now+3000;
     try{
-      if(!this.historyFile){
-        const files=(await fs.readdir(this.home)).filter(n=>/^thread_history_\d+\.sqlite$/.test(n));
-        this.historyFile=files.sort((a,b)=>parseInt(b.slice(15))-parseInt(a.slice(15)))[0];
-      }
-      if(!this.historyFile)return null;
-      const db=new DatabaseSync(path.join(this.home,this.historyFile),{readOnly:true,timeout:100});
+      const db=await this.historyDatabase();
+      if(!db)return null;
       let rows;
       try{rows=db.prepare('SELECT thread_id,turn_id,rollout_byte_offset,rollout_end_byte_offset FROM thread_turns WHERE root_turn_id=? AND thread_id<>? AND rollout_byte_offset IS NOT NULL').all(s.turn,id)}finally{db.close()}
       let tokens=0,latest=0,ongoing=false;
+      let input=0,cached=0,equivalent=0,anyInput=false,missingInput=false,missingCache=false,missingModel=false;
       const children=new Set();
       for(const row of rows){
         if(!threadId.test(row.thread_id)||!threadId.test(row.turn_id)||row.rollout_byte_offset<0)continue;
         let sample;
         try{sample=await this.childUsage(row,s.turn,family.cache)}catch{sample=family.cache.get(row.turn_id)}
-        if(!sample?.at)continue;
-        children.add(row.thread_id);tokens+=sample.tokens;latest=Math.max(latest,sample.at);
-        if(row.rollout_end_byte_offset==null)ongoing=true;
+        if(!sample)continue;
+        if(sample.at){
+          children.add(row.thread_id);tokens+=sample.tokens;latest=Math.max(latest,sample.at);
+          if(row.rollout_end_byte_offset==null)ongoing=true;
+        }
+        if(sample.input==null){if(sample.at)missingInput=true;continue}
+        anyInput=true;input+=sample.input;
+        if(sample.cached==null){missingCache=true;continue}
+        cached+=sample.cached;
+        const estimate=equivalentInput(sample.input,sample.cached,sample.mixedRates?undefined:sample.rate);
+        if(estimate==null)missingModel=true;
+        else equivalent+=estimate;
       }
-      family.value=children.size?{children:children.size,tokens,end:s.running||ongoing?now:Math.max(s.endedAt||0,latest)}:null;
+      family.value=children.size||anyInput?{children:children.size,tokens,
+        end:s.running||ongoing?now:Math.max(s.endedAt||0,latest),
+        input:anyInput?input:null,cached:missingCache?null:cached,equivalent:missingCache||missingModel?null:equivalent,missingInput}:null;
     }catch{this.historyFile=null}
     return family.value;
   }
@@ -346,12 +457,24 @@ export class LocalMetrics {
     let row;
     try{row=db.prepare('SELECT rollout_path FROM threads WHERE id=?').get(id)}finally{db.close()}
     if(!row?.rollout_path)return null;
-    const file=await fs.realpath(row.rollout_path);
-    const rel=path.relative(await fs.realpath(this.home),file);
-    if(!/^(sessions|archived_sessions)[\\/]/i.test(rel)||path.extname(file).toLowerCase()!=='.jsonl')return null;
-    const [stem,segment,...extra]=path.parse(file).name.toLowerCase().split('_');
-    if(!stem.endsWith('-'+id.toLowerCase())||extra.length||(segment!==undefined&&!threadId.test(segment)))return null;
-    return file;
+    const plain=row.rollout_path.replace(/\.jsonl\.zst$/i,'.jsonl');
+    if(!/\.jsonl$/i.test(plain))return null;
+    const home=await fs.realpath(this.home);
+    for(const candidate of [plain,plain+'.zst']){
+      try{
+        const compressed=isCompressedTranscript(candidate);
+        if(compressed&&!(await fs.lstat(candidate)).isFile())continue;
+        const file=await fs.realpath(candidate);
+        const rel=path.relative(home,file);
+        if(!/^(sessions|archived_sessions)[\\/]/i.test(rel))continue;
+        const basename=path.basename(file).toLowerCase(),suffix=compressed?'.jsonl.zst':'.jsonl';
+        if(!basename.endsWith(suffix))continue;
+        const [stem,segment,...extra]=basename.slice(0,-suffix.length).split('_');
+        if(!stem.endsWith('-'+id.toLowerCase())||extra.length||(segment!==undefined&&!threadId.test(segment)))continue;
+        return file;
+      }catch(error){if(!['ENOENT','ENOTDIR'].includes(error.code))throw error}
+    }
+    return null;
   }
   async session(id){
     if(!threadId.test(id))return {};
@@ -368,19 +491,38 @@ export class LocalMetrics {
     }
     const fd=await fs.open(entry.file,'r');
     try{
-      const st=await fd.stat();
-      if(entry.ino!==st.ino||entry.offset>st.size){
-        entry.offset=await initialOffset(fd,st.size);entry.partial=Buffer.alloc(0);
-        const preceding=Buffer.alloc(1);
-        if(entry.offset>0)await fd.read(preceding,0,1,entry.offset-1);
-        entry.skip=entry.offset>0&&preceding[0]!==10;entry.state={};entry.ino=st.ino;
+      const version=fileVersion(await fd.stat()),size=version.size;
+      const compressed=isCompressedTranscript(entry.file);
+      const unchanged=sameVersion(entry.version,version);
+      if(compressed&&unchanged&&(!entry.retryReadAt||Date.now()<entry.retryReadAt))return entry.state;
+      if(compressed||!canResume(entry.version,version)||entry.offset>size){
+        entry={file:entry.file,nextPathCheck:entry.nextPathCheck,offset:0,partial:Buffer.alloc(0),skip:false,state:{}};
+        this.entries.set(id,entry);
       }
-      const buf=Buffer.allocUnsafe(Math.min(CHUNK,st.size-entry.offset));
-      while(entry.offset<st.size){
-        const {bytesRead}=await fd.read(buf,0,Math.min(buf.length,st.size-entry.offset),entry.offset);
-        if(!bytesRead)break;
-        consume(entry,buf.subarray(0,bytesRead),id);entry.offset+=bytesRead;
+      if(compressed){
+        try{await readCompressedTranscript(fd,size,buf=>consume(entry,buf,id))}
+        catch{
+          entry.state={};entry.partial=Buffer.alloc(0);entry.skip=false;
+          entry.version=version;entry.retryReadAt=Date.now()+30000;
+          return entry.state;
+        }
+      }else{
+        if(!entry.version){
+          entry.offset=await initialOffset(fd,size,()=>this.indexedTurnStart(id,fd,size));
+          const preceding=Buffer.alloc(1);
+          if(entry.offset>0)await fd.read(preceding,0,1,entry.offset-1);
+          entry.skip=entry.offset>0&&preceding[0]!==10;
+        }
+        if(entry.offset<size){
+          const buf=Buffer.allocUnsafe(Math.min(CHUNK,size-entry.offset));
+          while(entry.offset<size){
+            const {bytesRead}=await fd.read(buf,0,Math.min(buf.length,size-entry.offset),entry.offset);
+            if(!bytesRead)break;
+            consume(entry,buf.subarray(0,bytesRead),id);entry.offset+=bytesRead;
+          }
+        }
       }
+      entry.version=version;
       const pending=entry.state.toolCandidate;
       if(pending){
         entry.state.toolCandidate=null;
@@ -427,13 +569,25 @@ export class LocalMetrics {
     const failure=s.failure && (!retry||s.failure.at>=retry.at||s.failure.phase==='failed')?s.failure:retry;
     const composition=wantContent?await this.content.get(this.entries.get(id)?.file):null;
     const agents=await this.agentTotals(id,s,entry);
+    const ownInput=s.turnInput??null,agentInput=agents?.input??null;
+    const turnInput=ownInput==null&&agentInput==null?null:(ownInput??0)+(agentInput??0);
+    const partialInput=agents?.missingInput||(agentInput!=null&&ownInput==null);
+    const turnCachedInput=turnInput==null||partialInput||s.incompleteCache||(agents&&agents.cached==null)?null:
+      (s.turnCachedInput??0)+(agents?.cached??0);
+    const turnEquivalentInput=turnCachedInput==null||s.incompleteEquivalent||(agents&&agents.equivalent==null)?null:
+      (s.turnEquivalentInput??0)+(agents?.equivalent??0);
+    let inputWarning=null;
+    if(partialInput)inputWarning='本轮有请求缺少输入记录，累计输入只含已记录部分。';
+    else if(turnInput==null&&s.turnOutput>0)inputWarning='本轮日志没有输入用量记录。';
+    else if(turnInput>0&&turnEquivalentInput==null)inputWarning=turnCachedInput==null?
+      '本轮缺少部分缓存记录，无法完整折算输入。':'本轮有模型无法确认或没有已知的缓存费率，无法完整折算输入。';
     const ownOutput=s.turnOutput??null;
-    const turnOutput=agents?(ownOutput??0)+agents.tokens:ownOutput;
-    if(agents&&agents.end>s.startedAt){
+    const turnOutput=agents?.children?(ownOutput??0)+agents.tokens:ownOutput;
+    if(agents?.children&&agents.end>s.startedAt){
       const ms=agents.end-s.startedAt;
       speed={kind:'family',tokens:turnOutput,ms,tps:1000*turnOutput/ms};
     }
-    return {speed,turn:s.turn??null,turnOutput,ownOutput,agentOutput:agents?.tokens??null,agentCount:agents?.children??0,sentAt:s.sentAt??null,finishedItem:s.finishedItem??null,ttft:s.ttft??null,ttftSource:s.ttftSource??null,running:s.running===true,context:s.context??null,composition,quota:quotaView(q),failure};
+    return {speed,turn:s.turn??null,turnInput,turnCachedInput,turnEquivalentInput,inputWarning,turnOutput,ownOutput,agentOutput:agents?.children?agents.tokens:null,agentCount:agents?.children??0,sentAt:s.sentAt??null,finishedItem:s.finishedItem??null,ttft:s.ttft??null,ttftSource:s.ttftSource??null,running:s.running===true,context:s.context??null,composition,quota:quotaView(q),failure};
   }
   async retry(id,s){
     const entry=this.entries.get(id);

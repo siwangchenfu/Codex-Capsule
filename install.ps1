@@ -5,7 +5,7 @@ $node = (Get-Command node.exe -ErrorAction Stop).Source
 & $node --disable-warning=ExperimentalWarning -e "require('node:sqlite'); if(typeof WebSocket!=='function') process.exit(1)"
 if ($LASTEXITCODE -ne 0) { throw 'Node.js 22.13 or newer with node:sqlite and WebSocket is required.' }
 $dir = Join-Path $env:LOCALAPPDATA 'CodexCapsule'
-$files = @('capsule.mjs','cdp.mjs','metrics.mjs','content.mjs','tokenizer.cjs','renderer.js','start-codex.ps1','follow-codex.ps1','PreparedDesktop.cs','uninstall.ps1')
+$files = @('capsule.mjs','cdp.mjs','metrics.mjs','transcript.mjs','content.mjs','tokenizer.cjs','renderer.js','start-codex.ps1','follow-codex.ps1','PreparedDesktop.cs','uninstall.ps1')
 foreach ($f in $files) { if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $f))) { throw "Missing $f" } }
 [void][IO.Directory]::CreateDirectory($dir)
 $freshInstall=!(Test-Path -LiteralPath (Join-Path $dir 'capsule.mjs'))

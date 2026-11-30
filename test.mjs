@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import zlib from 'node:zlib';
 import {DatabaseSync} from 'node:sqlite';
 import {scanContent} from './content.mjs';
 import {quotaView,summarizeRecord,retryDiagnostic,explainFailure,contextUsage,StreamRate,LocalMetrics} from './metrics.mjs';
@@ -14,7 +15,7 @@ test('parallel and reused agent turns count once under their root, including spl
   const db=new DatabaseSync(path.join(dir,'thread_history_1.sqlite'));
   const file=id=>path.join(dir,id+'.jsonl');
   const rec=(second,type,payload)=>JSON.stringify({timestamp:new Date(second*1000).toISOString(),type,payload})+'\n';
-  const usage=(agent,turn,total,r=root)=>rec(108,'token_usage_record',{thread_id:agent,turn_id:turn,root_turn_id:r,turn_token_usage:{output_tokens:total}});
+  const usage=(agent,turn,total,r=root)=>rec(108,'token_usage_record',{thread_id:agent,turn_id:turn,root_turn_id:r,turn_token_usage:{output_tokens:total,input_tokens:total*10}});
   try{
     db.exec('CREATE TABLE thread_turns(thread_id,turn_id,root_turn_id,rollout_byte_offset,rollout_end_byte_offset)');
     const add=db.prepare('INSERT INTO thread_turns VALUES(?,?,?,?,?)');
@@ -24,18 +25,22 @@ test('parallel and reused agent turns count once under their root, including spl
     const split=usage(b,t2,50);await fs.writeFile(file(b),split.slice(0,-4));add.run(b,t2,root,0,null);
     await fs.writeFile(file(parent),rec(100,'event_msg',{type:'task_started',turn_id:root})+
       rec(101,'event_msg',{type:'item_completed',thread_id:parent,turn_id:root,item:{type:'SubAgentActivity',agent_thread_id:a}})+
-      rec(109,'event_msg',{type:'token_count',info:{total_token_usage:{output_tokens:100},last_token_usage:{output_tokens:100}}})+
+      rec(109,'event_msg',{type:'token_count',info:{total_token_usage:{output_tokens:100,input_tokens:1000},last_token_usage:{output_tokens:100,input_tokens:1000,cached_input_tokens:500}}})+
       rec(110,'event_msg',{type:'task_complete',turn_id:root}));
     const m=new LocalMetrics(dir,dir);m.logPath=async id=>file(id);
-    assert.equal((await m.read(parent)).turnOutput,145);
+    const initial=await m.read(parent);
+    assert.equal(initial.turnOutput,145);
+    assert.equal(initial.turnInput,1450);
     await fs.appendFile(file(b),split.slice(-4));
     db.prepare('UPDATE thread_turns SET rollout_end_byte_offset=? WHERE thread_id=?').run(split.length,b);
     m.entries.get(parent).family.next=0;
     const both=await m.read(parent);
     assert.equal(both.agentCount,2);assert.equal(both.agentOutput,95);
+    assert.equal(both.turnInput,1950);
     assert.equal(both.speed.tps,19.5);assert.equal((await m.read(parent)).turnOutput,195);
     await fs.appendFile(file(parent),rec(120,'event_msg',{type:'task_started',turn_id:other}));
     assert.equal((await m.read(parent)).agentCount,0);
+    assert.equal((await m.read(parent)).turnInput,null);
   }finally{db.close();await fs.rm(dir,{recursive:true,force:true})}
 });
 test('an open chat follows its indexed rollout segment without mixing another thread',async()=>{
@@ -67,7 +72,8 @@ test('whole-turn output survives restart beyond the normal log tail; duplicates,
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'capsule-output-')),file=path.join(dir,'test.jsonl');
   const id='a0000000-0000-4000-8000-000000000001';
   const ev=(type,body={})=>JSON.stringify({timestamp:'2026-11-22T01:01:00Z',ordinal:1,type:'event_msg',payload:{type,...body}})+'\n';
-  const usage=(total,last,extra={})=>ev('token_count',{info:{total_token_usage:{output_tokens:total},last_token_usage:{output_tokens:last,reasoning_output_tokens:1}},...extra});
+  const usage=(total,last,extra={})=>ev('token_count',{info:{total_token_usage:{output_tokens:total,input_tokens:total*10},
+    last_token_usage:{output_tokens:last,input_tokens:last*10,cached_input_tokens:last*3,reasoning_output_tokens:1}},...extra});
   const reader=()=>{const m=new LocalMetrics(dir,dir);m.logPath=async()=>file;return m};
   try{
     await fs.writeFile(file,usage(1200,45)+ev('task_started',{turn_id:'t'})+usage(1200,45)+usage(1250,50));
@@ -75,11 +81,152 @@ test('whole-turn output survives restart beyond the normal log tail; duplicates,
     await fs.appendFile(file,ev('item_completed',{item:{type:'CommandExecution',output:'a'.repeat(4*1024*1024)}})+usage(1250,50)+usage(9000,100,{thread_id:'other'})+usage(8000,200,{turn_id:'other'})+usage(1320,70)+ev('task_complete',{turn_id:'t'}));
     assert.equal((await m.session(id)).turnOutput,120);
     assert.equal((await reader().session(id)).turnOutput,120);
+    assert.equal((await reader().session(id)).turnInput,1200);
     await fs.appendFile(file,ev('task_started',{turn_id:'new'})+ev('token_count',{info:null}));
     assert.equal((await m.session(id)).turnOutput,null);
     await fs.appendFile(file,usage(1332,12)+ev('task_started',{turn_id:'new'})+usage(4,4)+usage(4,4)+ev('turn_aborted',{turn_id:'new'}));
     assert.equal((await m.session(id)).turnOutput,16);
   }finally{await fs.unlink(file);await fs.rmdir(dir)}
+});
+test('a verified turn index avoids scanning the current tool result backwards without losing the prior usage baseline',async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'capsule-index-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const file=path.join(dir,'rollout.jsonl'),id='a0000000-0000-4000-8000-000000000001';
+  const turn='b0000000-0000-4000-8000-000000000001';
+  const record=(type,payload)=>JSON.stringify({timestamp:'2026-11-22T01:01:00Z',ordinal:1,type,payload})+'\n';
+  const event=(type,fields)=>record('event_msg',{type,...fields});
+  const usage=(total,last)=>event('token_count',{info:{total_token_usage:{output_tokens:total},
+    last_token_usage:{output_tokens:last,total_tokens:4000},model_context_window:16000}});
+  const before=usage(100,90),start=event('task_started',{turn_id:turn});
+  const large=event('item_completed',{item:{type:'CommandExecution',output:'x'.repeat(5*1024*1024)}});
+  await fs.writeFile(file,before+start+large+usage(112,4));
+  const db=new DatabaseSync(path.join(dir,'thread_history_1.sqlite'));
+  try{
+    db.exec('CREATE TABLE thread_turns(thread_id,turn_id,rollout_ordinal,rollout_byte_offset)');
+    db.prepare('INSERT INTO thread_turns VALUES(?,?,?,?)').run(id,turn,1,Buffer.byteLength(before));
+    const read=async()=>{
+      const m=new LocalMetrics(dir,dir);m.logPath=async()=>file;
+      const original=fs.open;
+      let bytes=0;
+      fs.open=async(...args)=>{
+        const fd=await original(...args),read=fd.read.bind(fd);
+        fd.read=async(...params)=>{const result=await read(...params);bytes+=result.bytesRead;return result};
+        return fd;
+      };
+      try{return {state:await m.session(id),bytes}}finally{fs.open=original}
+    };
+    const indexed=await read();
+    db.prepare('UPDATE thread_turns SET rollout_byte_offset=rollout_byte_offset+1').run();
+    const fallback=await read();
+    assert.equal(indexed.state.turnOutput,12);
+    assert.equal(indexed.state.context.used,4000);
+    assert.deepEqual(indexed.state,fallback.state);
+    assert.ok(indexed.bytes<fallback.bytes*0.65,`${indexed.bytes} vs ${fallback.bytes}`);
+  }finally{db.close()}
+});
+test('same-size rewrites refresh both usage and context composition',async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'capsule-rewrite-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const file=path.join(dir,'rollout.jsonl'),id='a0000000-0000-4000-8000-000000000001';
+  const fixture=(tokens,kind)=>JSON.stringify({type:'event_msg',payload:{type:'token_count',
+    info:{last_token_usage:{total_tokens:tokens},model_context_window:16000}}})+'\n'+
+    JSON.stringify({type:'response_item',payload:{type:'message',role:'user',content:[{type:kind}]}})+'\n';
+  const m=new LocalMetrics(dir,dir);m.logPath=async()=>file;
+  await fs.writeFile(file,fixture(4000,'input_image'));
+  assert.equal((await m.session(id)).context.used,4000);
+  const first=await scanContent(file);
+  assert.equal(first.stats.images,1);
+  await fs.writeFile(file,fixture(9000,'input_audio'));
+  const when=new Date(Date.now()+2000);await fs.utimes(file,when,when);
+  assert.equal((await m.session(id)).context.used,9000);
+  const changed=await scanContent(file,first);
+  assert.equal(changed.stats.images,0);
+  assert.equal(changed.stats.audio,1);
+});
+test('compressed indexed sessions fall back to the sibling, read all frames and prefer a live plain log',
+  {skip:!zlib.zstdCompressSync},async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'capsule-zstd-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const id='a0000000-0000-4000-8000-000000000001';
+  const sessions=path.join(dir,'sessions'),file=path.join(sessions,`rollout-2026-11-22T01-01-00-${id}.jsonl`);
+  await fs.mkdir(sessions);
+  const db=new DatabaseSync(path.join(dir,'state_5.sqlite'));
+  const event=(type,fields)=>JSON.stringify({type:'event_msg',payload:{type,...fields}})+'\n';
+  const usage=n=>event('token_count',{info:{last_token_usage:{total_tokens:n,output_tokens:7},
+    total_token_usage:{output_tokens:7},model_context_window:16000}});
+  const image=JSON.stringify({type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_image'}]}})+'\n';
+  const first=event('task_started',{turn_id:'one'})+usage(1000), second=image+usage(2000)+event('task_complete',{turn_id:'one'});
+  const compress=x=>zlib.zstdCompressSync(Buffer.from(x));
+  try{
+    db.exec('CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT)');
+    db.prepare('INSERT INTO threads VALUES(?,?)').run(id,file);
+    const m=new LocalMetrics(dir,dir);
+    const joined=Buffer.concat([compress(first),compress(second)]);
+    await fs.writeFile(file+'.zst',joined);
+    assert.equal((await m.session(id)).context.used,2000);
+    assert.equal((await m.session(id)).turnOutput,7);
+    assert.equal((await scanContent(file+'.zst')).stats.images,1);
+    db.prepare('UPDATE threads SET rollout_path=?').run(file+'.zst');
+    assert.equal(await m.logPath(id),await fs.realpath(file+'.zst'));
+    await fs.writeFile(file+'.zst',joined.subarray(0,-3));
+    assert.equal((await m.read(id)).context,null);
+    await fs.writeFile(file,usage(3000));
+    assert.equal(await m.logPath(id),await fs.realpath(file));
+    m.entries.get(id).nextPathCheck=0;
+    assert.equal((await m.session(id)).context.used,3000);
+  }finally{db.close()}
+});
+test('compressed child usage uses decoded offsets and keeps the root turn boundary',
+  {skip:!zlib.zstdCompressSync},async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'capsule-child-zstd-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const file=path.join(dir,'child.jsonl.zst'),root='root',child='child',turn='turn';
+  const record=(output,rootId=root)=>JSON.stringify({timestamp:'2026-11-22T01:01:00Z',type:'token_usage_record',
+    payload:{thread_id:child,turn_id:turn,root_turn_id:rootId,turn_token_usage:{output_tokens:output}}})+'\n';
+  const prefix=record(999)+record(8000,'other'),scope=record(20)+record(20),suffix=record(1000);
+  const bytes=Buffer.from(prefix+scope+suffix),offset=Buffer.byteLength(prefix),end=offset+Buffer.byteLength(scope);
+  const frames=[bytes.subarray(0,offset+17),bytes.subarray(offset+17)];
+  await fs.writeFile(file,Buffer.concat(frames.map(bytes=>zlib.zstdCompressSync(bytes))));
+  const metrics=new LocalMetrics(dir,dir);metrics.logPath=async()=>file;
+  const result=await metrics.childUsage({thread_id:child,turn_id:turn,rollout_byte_offset:offset,
+    rollout_end_byte_offset:end},root,new Map());
+  assert.equal(result.tokens,20);
+  assert.equal(result.done,true);
+});
+test('input uses the model cache ratio, keeps the raw counts, and warns about missing evidence',async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'capsule-input-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const file=path.join(dir,'rollout.jsonl'),id='a0000000-0000-4000-8000-000000000001';
+  const row=(type,payload)=>JSON.stringify({type,payload})+'\n';
+  const event=(type,fields)=>row('event_msg',{type,...fields});
+  const model=(turn,model)=>row('turn_context',{turn_id:turn,model});
+  const usage=(turn,input,cached,lastInput,lastCached)=>event('token_count',{turn_id:turn,info:{
+    total_token_usage:{input_tokens:input,cached_input_tokens:cached},
+    last_token_usage:{input_tokens:lastInput,cached_input_tokens:lastCached}
+  }});
+  const start=turn=>event('task_started',{turn_id:turn});
+  const first=usage('one',1000,800,1000,800);
+  await fs.writeFile(file,start('one')+model('one','gpt-6.2-sol')+first+first+
+    event('model_rerouted',{turn_id:'one',to_model:'gpt-6-astra'})+usage('one',2000,1600,1000,800));
+  const m=new LocalMetrics(dir,dir);m.logPath=async()=>file;
+  let report=await m.read(id);
+  assert.equal(report.turnInput,2000);
+  assert.equal(report.turnCachedInput,1600);
+  assert.equal(report.turnEquivalentInput,520);
+  assert.equal(report.inputWarning,null);
+  assert.equal(report.speed,null);
+  await fs.appendFile(file,start('two')+usage('two',3000,2400,1000,800));
+  report=await m.read(id);
+  assert.equal(report.turnInput,1000);
+  assert.equal(report.turnCachedInput,800);
+  assert.equal(report.turnEquivalentInput,null);
+  assert.match(report.inputWarning,/模型/);
+  await fs.appendFile(file,start('three')+model('three','gpt-6.2-astra')+usage('three',4000,undefined,1000,undefined));
+  report=await m.read(id);
+  assert.equal(report.turnInput,1000);
+  assert.equal(report.turnCachedInput,null);
+  assert.equal(report.turnEquivalentInput,null);
+  assert.match(report.inputWarning,/缓存记录/);
 });
 test('first commentary counts, empty reasoning and tool events do not; later messages cannot replace it',()=>{
   const s={},send=(type,payload={})=>summarizeRecord(s,{type:'event_msg',payload:{type,turn_id:'t',...payload}},'A');
