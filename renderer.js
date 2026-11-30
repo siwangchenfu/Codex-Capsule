@@ -134,10 +134,10 @@
     return mins>=60?Math.floor(mins/60)+'小时 '+mins%60+'分':mins+'分';
   }
   const alive=e=>!!e?.isConnected&&!!e.offsetWidth&&e.getClientRects().length>0;
-  function identity(){
-    if(!alive(root))return '';
-    if(root.dataset.composerPlacement==='home')return 'home';
-    const ids=new Set([...root.querySelectorAll('['+idAttr+']')].map(e=>e.getAttribute(idAttr)));
+  function identity(composer){
+    if(!alive(composer)||composer.hasAttribute('data-chatgpt-composer'))return '';
+    if(composer.dataset.composerPlacement==='home')return 'home';
+    const ids=new Set([...composer.querySelectorAll('['+idAttr+']')].map(e=>e.getAttribute(idAttr)));
     const value=ids.size===1?[...ids][0]:'';
     return /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)?value:'';
   }
@@ -381,10 +381,17 @@
       footer.dataset.dictationView!=='waveform'&&!!root.querySelector(requestCard);
     root.toggleAttribute('data-codex-capsule-question',open);
   }
-  function mount(f){
+  function unmount(){
     closeDetail();sizing?.disconnect();toolbarWatch?.disconnect();host?.remove();root?.removeAttribute('data-codex-capsule-question');
-    footer=f;root=f.closest('[data-composer-placement]');
-    host=document.createElement('div');host.dataset.codexCapsule='';
+    cancelAnimationFrame(layoutFrame);layoutFrame=0;
+    host=null;root=null;footer=null;id='';signature='';summaryWatch=null;
+  }
+  function mount(f,composer,next){
+    unmount();
+    const leading=f.querySelector('[data-composer-leading-controls]')?.firstElementChild;
+    if(!leading)return;
+    footer=f;root=composer;id=next;
+    host=document.createElement('div');host.dataset.codexCapsule='';host.dataset.thread=id;
     host.style.cssText='position:relative;display:block;align-self:center;flex:0 0 0;width:0;height:0;min-width:0;box-sizing:border-box';
     shadow=host.attachShadow({mode:'open'});
     const style=document.createElement('style');
@@ -453,9 +460,7 @@
     pop.onpointerenter=()=>clearTimeout(hideTimer);pop.onpointerleave=leave;
     pop.onclick=event=>{if(event.button===0&&active==='context'&&!pinned)show('context',true)};
     const ownPop=pop;pop.addEventListener('toggle',()=>{if(pop===ownPop&&!pop.matches(':popover-open')){active='';pinned=false;contextHistoryOpen=false}});
-    const leading=f.querySelector('[data-composer-leading-controls]')?.firstElementChild;
-    if(!leading)return;
-    shadow.append(style,strip,pop);leading.append(host);id='';signature='';draw(null);
+    shadow.append(style,strip,pop);leading.append(host);draw(null);
     sizing=new ResizeObserver(fit);sizing.observe(f);sizing.observe(leading);
     const input=f.querySelector('[data-composer-input]');if(input)sizing.observe(input);
     const trailing=f.querySelector('[data-composer-trailing-controls]');if(trailing)sizing.observe(trailing);
@@ -470,12 +475,18 @@
     updateQuestionLayout();fit();
   }
   function sync(){
-    if(!alive(footer)||!host?.isConnected){
-      const f=[...document.querySelectorAll(':is([data-composer-placement="thread"],[data-composer-placement="home"]) [data-composer-footer-responsive]')].find(alive);
-      if(!f){sizing?.disconnect();toolbarWatch?.disconnect();closeDetail();host?.remove();root?.removeAttribute('data-codex-capsule-question');host=null;root=null;footer=null;id='';return ''}
-      mount(f);
+    const f=alive(footer)&&host?.isConnected?footer:
+      [...document.querySelectorAll(':is([data-composer-placement="thread"],[data-composer-placement="home"]) [data-composer-footer-responsive]')].find(alive);
+    const composer=f?.closest('[data-composer-placement]');
+    const next=identity(composer);
+    if(!next){
+      if(host)unmount();
+      return '';
     }
-    const next=identity();
+    if(f!==footer||composer!==root||!host?.isConnected){
+      mount(f,composer,next);
+      return id;
+    }
     if(next!==id){closeDetail();summaryWatch=null;id=next;host.dataset.thread=id;signature='';draw(null)}
     return id;
   }
@@ -498,7 +509,7 @@
       }
     }
   });
-  observer.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:[idAttr]});
+  observer.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:[idAttr,'data-chatgpt-composer']});
   const reposition=()=>{if(active)place()};
   window.addEventListener('resize',reposition);
   window.addEventListener('scroll',reposition,true);
@@ -525,7 +536,7 @@
       return true;
     },
     dispose(){observer.disconnect();window.removeEventListener('message',watchSummary);window.removeEventListener('resize',reposition);window.removeEventListener('scroll',reposition,true);
-      sizing?.disconnect();toolbarWatch?.disconnect();cancelAnimationFrame(layoutFrame);closeDetail();host?.remove();root?.removeAttribute('data-codex-capsule-question');questionStyle.remove();delete window[key]}
+      unmount();questionStyle.remove();delete window[key]}
   };
   return true;
 })();
