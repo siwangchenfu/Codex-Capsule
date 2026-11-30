@@ -15,7 +15,7 @@ test('parallel and reused agent turns count once under their root, including spl
   const db=new DatabaseSync(path.join(dir,'thread_history_1.sqlite'));
   const file=id=>path.join(dir,id+'.jsonl');
   const rec=(second,type,payload)=>JSON.stringify({timestamp:new Date(second*1000).toISOString(),type,payload})+'\n';
-  const usage=(agent,turn,total,r=root)=>rec(108,'token_usage_record',{thread_id:agent,turn_id:turn,root_turn_id:r,turn_token_usage:{output_tokens:total,input_tokens:total*10}});
+  const usage=(agent,turn,total,r=root)=>rec(108,'token_usage_record',{thread_id:agent,turn_id:turn,root_turn_id:r,turn_token_usage:{output_tokens:total,input_tokens:total*10,cached_input_tokens:total*2}});
   try{
     db.exec('CREATE TABLE thread_turns(thread_id,turn_id,root_turn_id,rollout_byte_offset,rollout_end_byte_offset)');
     const add=db.prepare('INSERT INTO thread_turns VALUES(?,?,?,?,?)');
@@ -31,6 +31,8 @@ test('parallel and reused agent turns count once under their root, including spl
     const initial=await m.read(parent);
     assert.equal(initial.turnOutput,145);
     assert.equal(initial.turnInput,1450);
+    assert.equal(initial.turnCachedInput,590);
+    assert.equal(initial.turnCacheRate,100*590/1450);
     await fs.appendFile(file(b),split.slice(-4));
     db.prepare('UPDATE thread_turns SET rollout_end_byte_offset=? WHERE thread_id=?').run(split.length,b);
     m.entries.get(parent).family.next=0;
@@ -193,40 +195,43 @@ test('compressed child usage uses decoded offsets and keeps the root turn bounda
   assert.equal(result.tokens,20);
   assert.equal(result.done,true);
 });
-test('input uses the model cache ratio, keeps the raw counts, and warns about missing evidence',async t=>{
+test('turn cache hit rate uses cumulative input, resets between turns and leaves missing cache unknown',async t=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'capsule-input-'));
   t.after(()=>fs.rm(dir,{recursive:true,force:true}));
   const file=path.join(dir,'rollout.jsonl'),id='a0000000-0000-4000-8000-000000000001';
   const row=(type,payload)=>JSON.stringify({type,payload})+'\n';
   const event=(type,fields)=>row('event_msg',{type,...fields});
-  const model=(turn,model)=>row('turn_context',{turn_id:turn,model});
   const usage=(turn,input,cached,lastInput,lastCached)=>event('token_count',{turn_id:turn,info:{
     total_token_usage:{input_tokens:input,cached_input_tokens:cached},
     last_token_usage:{input_tokens:lastInput,cached_input_tokens:lastCached}
   }});
   const start=turn=>event('task_started',{turn_id:turn});
   const first=usage('one',1000,800,1000,800);
-  await fs.writeFile(file,start('one')+model('one','gpt-6.2-sol')+first+first+
-    event('model_rerouted',{turn_id:'one',to_model:'gpt-6-astra'})+usage('one',2000,1600,1000,800));
+  await fs.writeFile(file,start('one')+first+first+usage('one',1500,850,500,50));
   const m=new LocalMetrics(dir,dir);m.logPath=async()=>file;
   let report=await m.read(id);
-  assert.equal(report.turnInput,2000);
-  assert.equal(report.turnCachedInput,1600);
-  assert.equal(report.turnEquivalentInput,520);
+  assert.equal(report.turnInput,1500);
+  assert.equal(report.turnCachedInput,850);
+  assert.equal(report.turnCacheRate,100*850/1500);
   assert.equal(report.inputWarning,null);
   assert.equal(report.speed,null);
-  await fs.appendFile(file,start('two')+usage('two',3000,2400,1000,800));
+  await fs.appendFile(file,start('two')+usage('two',2500,850,1000,0));
   report=await m.read(id);
   assert.equal(report.turnInput,1000);
-  assert.equal(report.turnCachedInput,800);
-  assert.equal(report.turnEquivalentInput,null);
-  assert.match(report.inputWarning,/模型/);
-  await fs.appendFile(file,start('three')+model('three','gpt-6.2-astra')+usage('three',4000,undefined,1000,undefined));
+  assert.equal(report.turnCachedInput,0);
+  assert.equal(report.turnCacheRate,0);
+  assert.equal(report.inputWarning,null);
+  await fs.appendFile(file,start('three')+usage('three',3500,undefined,1000,undefined));
   report=await m.read(id);
   assert.equal(report.turnInput,1000);
   assert.equal(report.turnCachedInput,null);
-  assert.equal(report.turnEquivalentInput,null);
+  assert.equal(report.turnCacheRate,null);
   assert.match(report.inputWarning,/缓存记录/);
+  await fs.appendFile(file,start('four')+usage('four',3500,850,0,0));
+  report=await m.read(id);
+  assert.equal(report.turnInput,0);
+  assert.equal(report.turnCacheRate,null);
+  assert.equal(report.inputWarning,null);
 });
 test('first commentary counts, empty reasoning and tool events do not; later messages cannot replace it',()=>{
   const s={},send=(type,payload={})=>summarizeRecord(s,{type:'event_msg',payload:{type,turn_id:'t',...payload}},'A');

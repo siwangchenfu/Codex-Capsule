@@ -205,13 +205,9 @@
       input.append(element('span','','本轮累计输入'),element('b','',v.turnInput==null?'待记录':num(v.turnInput)+' tokens'));
       pop.append(grid,input);
       if(v.turnCachedInput!=null){
-        pop.append(element('div','input-breakdown','未缓存 '+num(v.turnInput-v.turnCachedInput)+' · 缓存 '+num(v.turnCachedInput)));
-      }
-      if(v.turnEquivalentInput!=null){
-        const estimate=element('div','turn-output');
-        estimate.append(element('span','','按积分折算输入'),element('b','','≈ '+num(v.turnEquivalentInput)+' tokens'));
-        estimate.title='未缓存输入 ＋ 缓存输入 × 对应模型的 Codex 积分费率比例。仅为输入折算量。';
-        pop.append(estimate);
+        const breakdown=element('div','input-breakdown','未缓存 '+num(v.turnInput-v.turnCachedInput)+' · 缓存 '+num(v.turnCachedInput));
+        if(v.turnCacheRate!=null)breakdown.append(element('span','',' · 缓存命中'+num(v.turnCacheRate)+'%'));
+        pop.append(breakdown);
       }
       const total=element('div','turn-output');
       total.append(element('span','','本轮累计输出'),element('b','',v.turnOutput==null?'待记录':num(v.turnOutput)+' tokens'));
@@ -374,6 +370,7 @@
       .turn-output b{font-variant-numeric:tabular-nums}
       .input-breakdown,.input-warning{font-size:11px;line-height:1.45;margin-top:3px}
       .input-breakdown{opacity:.8}
+      .input-breakdown span{white-space:nowrap}
       .input-warning{color:var(--text-warning,#c98930);margin-top:6px}
       .speed-stat,.ctx-entry{border-inline-start:2px solid var(--part);padding-inline-start:7px}
       .stat-label,.unit{font-size:11px;opacity:.76}.speed-value{display:flex;align-items:baseline;flex-wrap:wrap;gap:0 4px;font-variant-numeric:tabular-nums}

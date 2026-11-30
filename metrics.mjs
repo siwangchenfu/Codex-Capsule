@@ -33,26 +33,15 @@ const pct = n => Math.max(0,Math.min(100,n));
 const count=n=>Number.isSafeInteger(n)&&n>=0?n:null;
 let toolTokenizer;
 
-// Codex Standard credit rate ratios (cached input divided by regular input).
-// https://learn.chatgpt.com/docs/pricing#token-rates
-const cacheCreditRate=new Map([
-  ['gpt-6.2-astra',0.05],['gpt-6.2-sol',0.05],['gpt-6.1-sol',0.05],['gpt-6.1-terra',0.05],
-  ['gpt-6-astra',0.1],['gpt-6-sol',0.1],['gpt-6-luna',0.1],
-  ['gpt-5.6-sol',0.1],['gpt-5.6-terra',0.1],['gpt-5.6-luna',0.1]
-]);
 function inputUsage(usage){
   const input=count(usage?.input_tokens),cached=count(usage?.cached_input_tokens);
   return {input,cached:input!=null&&cached!=null&&cached<=input?cached:null};
-}
-function equivalentInput(input,cached,rate){
-  if(input==null||cached==null||(cached>0&&rate==null))return null;
-  return input-cached+cached*(rate??0);
 }
 function trackTurnInput(state,info,inTurn){
   const total=inputUsage(info?.total_token_usage);
   if(total.input==null)return;
   const prior=state.inputWatermark;
-  state.inputWatermark={...total,rate:state.cacheRate};
+  state.inputWatermark=total;
   if(!inTurn)return;
   const last=inputUsage(info?.last_token_usage);
   const fromTotal=prior&&total.input>=prior.input;
@@ -64,10 +53,6 @@ function trackTurnInput(state,info,inTurn){
   if(cached==null||cached<0||cached>delta)cached=delta===last.input?last.cached:null;
   if(cached==null)state.incompleteCache=true;
   else state.turnCachedInput=(state.turnCachedInput??0)+cached;
-  const rate=fromTotal&&delta!==last.input&&prior.rate!==state.cacheRate?undefined:state.cacheRate;
-  const estimate=equivalentInput(delta,cached,rate);
-  if(estimate==null)state.incompleteEquivalent=true;
-  else state.turnEquivalentInput=(state.turnEquivalentInput??0)+estimate;
 }
 
 export function contextUsage(info){
@@ -124,11 +109,6 @@ export function retryDiagnostic(body,turn,at){
 }
 
 export function summarizeRecord(state, rec, id) {
-  if(rec.type==='turn_context'){
-    const p=rec.payload;
-    if(state.turn&&p?.turn_id===state.turn)state.cacheRate=cacheCreditRate.get(p.model);
-    return;
-  }
   if(rec.type==='response_item'){
     const p=rec.payload;
     if(!state.running||!state.turn||!(p?.type==='function_call'||p?.type==='custom_tool_call'))return;
@@ -154,8 +134,7 @@ export function summarizeRecord(state, rec, id) {
       if(e.turn_id&&state.turn===e.turn_id)break;
       state.turn=e.turn_id;
       state.turnOutput=null;
-      state.turnInput=null;state.turnCachedInput=null;state.turnEquivalentInput=null;
-      state.incompleteCache=false;state.incompleteEquivalent=false;state.cacheRate=undefined;
+      state.turnInput=null;state.turnCachedInput=null;state.incompleteCache=false;
       state.speed=null;
       state.speedAt=0;state.toolCandidate=null;state.toolIds=new Set();
       state.finishedItem=null;
@@ -173,9 +152,6 @@ export function summarizeRecord(state, rec, id) {
       state.failure=explainFailure([e.message,e.additional_details??e.additionalDetails,JSON.stringify(info)].join(' '),retry===true?'retry':'failed',at);
       break;
     }
-    case 'model_rerouted':
-      if(state.turn&&(!e.turn_id||e.turn_id===state.turn))state.cacheRate=cacheCreditRate.get(e.to_model??e.toModel);
-      break;
     case 'task_complete':
       if(state.turn && e.turn_id && state.turn!==e.turn_id)return;
       state.running=false;
@@ -297,7 +273,7 @@ async function initialOffset(fd,size,findIndexedStart){
 function consume(entry,buffer,id){
   consumeLines(entry,buffer,MAX_LINE,line=>{
     const header=line.subarray(0,180);
-    if(line.includes('"event_msg"')||header.includes('"response_item"')||header.includes('"turn_context"')){
+    if(line.includes('"event_msg"')||header.includes('"response_item"')){
       try{summarizeRecord(entry.state,JSON.parse(line.toString()),id)}catch{}
     }
   });
@@ -361,20 +337,10 @@ export class LocalMetrics {
           partial:Buffer.alloc(0),skip:false};
       }
       const collect=buf=>consumeLines(cursor,buf,16384,line=>{
-        const header=line.subarray(0,160);
-        const rerouteHeader=header.includes('"event_msg"')&&header.includes('"model_rerouted"');
-        if(!header.includes('"token_usage_record"')&&!header.includes('"turn_context"')&&!rerouteHeader)return;
+        if(!line.subarray(0,160).includes('"token_usage_record"'))return;
         let r;try{r=JSON.parse(line.toString())}catch{}
         const p=r?.payload;
-        if(p?.turn_id!==turn||(p.root_turn_id&&p.root_turn_id!==root)||(p.thread_id&&p.thread_id!==child))return;
-        const rerouted=r.type==='event_msg'&&p.type==='model_rerouted';
-        if(r.type==='turn_context'||rerouted){
-          const rate=cacheCreditRate.get(rerouted?(p.to_model??p.toModel):p.model);
-          if(cursor.modelSeen&&cursor.rate!==rate)cursor.mixedRates=true;
-          cursor.rate=rate;cursor.modelSeen=true;
-          return;
-        }
-        if(r.type!=='token_usage_record'||p.thread_id!==child||p.root_turn_id!==root)return;
+        if(r?.type!=='token_usage_record'||p?.turn_id!==turn||p.thread_id!==child||p.root_turn_id!==root)return;
         const {input,cached}=inputUsage(p.turn_token_usage);
         if(input!=null&&(cursor.input==null||input>cursor.input||(input===cursor.input&&cached!=null))){
           cursor.input=input;cursor.cached=cached;
@@ -424,7 +390,7 @@ export class LocalMetrics {
       let rows;
       try{rows=db.prepare('SELECT thread_id,turn_id,rollout_byte_offset,rollout_end_byte_offset FROM thread_turns WHERE root_turn_id=? AND thread_id<>? AND rollout_byte_offset IS NOT NULL').all(s.turn,id)}finally{db.close()}
       let tokens=0,latest=0,ongoing=false;
-      let input=0,cached=0,equivalent=0,anyInput=false,missingInput=false,missingCache=false,missingModel=false;
+      let input=0,cached=0,anyInput=false,missingInput=false,missingCache=false;
       const children=new Set();
       for(const row of rows){
         if(!threadId.test(row.thread_id)||!threadId.test(row.turn_id)||row.rollout_byte_offset<0)continue;
@@ -439,13 +405,10 @@ export class LocalMetrics {
         anyInput=true;input+=sample.input;
         if(sample.cached==null){missingCache=true;continue}
         cached+=sample.cached;
-        const estimate=equivalentInput(sample.input,sample.cached,sample.mixedRates?undefined:sample.rate);
-        if(estimate==null)missingModel=true;
-        else equivalent+=estimate;
       }
       family.value=children.size||anyInput?{children:children.size,tokens,
         end:s.running||ongoing?now:Math.max(s.endedAt||0,latest),
-        input:anyInput?input:null,cached:missingCache?null:cached,equivalent:missingCache||missingModel?null:equivalent,missingInput}:null;
+        input:anyInput?input:null,cached:missingCache?null:cached,missingInput}:null;
     }catch{this.historyFile=null}
     return family.value;
   }
@@ -574,20 +537,18 @@ export class LocalMetrics {
     const partialInput=agents?.missingInput||(agentInput!=null&&ownInput==null);
     const turnCachedInput=turnInput==null||partialInput||s.incompleteCache||(agents&&agents.cached==null)?null:
       (s.turnCachedInput??0)+(agents?.cached??0);
-    const turnEquivalentInput=turnCachedInput==null||s.incompleteEquivalent||(agents&&agents.equivalent==null)?null:
-      (s.turnEquivalentInput??0)+(agents?.equivalent??0);
+    const turnCacheRate=turnInput>0&&turnCachedInput!=null?100*turnCachedInput/turnInput:null;
     let inputWarning=null;
     if(partialInput)inputWarning='本轮有请求缺少输入记录，累计输入只含已记录部分。';
     else if(turnInput==null&&s.turnOutput>0)inputWarning='本轮日志没有输入用量记录。';
-    else if(turnInput>0&&turnEquivalentInput==null)inputWarning=turnCachedInput==null?
-      '本轮缺少部分缓存记录，无法完整折算输入。':'本轮有模型无法确认或没有已知的缓存费率，无法完整折算输入。';
+    else if(turnInput>0&&turnCachedInput==null)inputWarning='本轮缺少部分缓存记录，无法显示缓存命中率。';
     const ownOutput=s.turnOutput??null;
     const turnOutput=agents?.children?(ownOutput??0)+agents.tokens:ownOutput;
     if(agents?.children&&agents.end>s.startedAt){
       const ms=agents.end-s.startedAt;
       speed={kind:'family',tokens:turnOutput,ms,tps:1000*turnOutput/ms};
     }
-    return {speed,turn:s.turn??null,turnInput,turnCachedInput,turnEquivalentInput,inputWarning,turnOutput,ownOutput,agentOutput:agents?.children?agents.tokens:null,agentCount:agents?.children??0,sentAt:s.sentAt??null,finishedItem:s.finishedItem??null,ttft:s.ttft??null,ttftSource:s.ttftSource??null,running:s.running===true,context:s.context??null,composition,quota:quotaView(q),failure};
+    return {speed,turn:s.turn??null,turnInput,turnCachedInput,turnCacheRate,inputWarning,turnOutput,ownOutput,agentOutput:agents?.children?agents.tokens:null,agentCount:agents?.children??0,sentAt:s.sentAt??null,finishedItem:s.finishedItem??null,ttft:s.ttft??null,ttftSource:s.ttftSource??null,running:s.running===true,context:s.context??null,composition,quota:quotaView(q),failure};
   }
   async retry(id,s){
     const entry=this.entries.get(id);
