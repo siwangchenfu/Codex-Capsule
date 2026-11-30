@@ -222,13 +222,13 @@
         response=v.ttft>999000?'999+':waitNumber(v,displayed);
       }
       const grid=element('div','speed-grid');
+      grid.style.setProperty('--part',buttons.speed.style.getPropertyValue('--ink'));
       const measures=[
-        [s?.kind==='family'?'本轮合计均速':s?.kind==='toolPending'?'工具参数生成中':s?.kind==='tool'?'工具参数平均速度':s?.live?'近 3 秒速度':'片段平均速度',s?.kind==='toolPending'?num(s.ms/1000):s?speedNumber(s):empty,s?.kind==='toolPending'?'秒':'tokens/秒',buttons.speed.style.getPropertyValue('--ink')],
-        ['首次响应',response,'秒','#88a9df']
+        [s?.kind==='family'?'本轮合计均速':s?.kind==='toolPending'?'工具参数生成中':s?.kind==='tool'?'工具参数平均速度':s?.live?'近 3 秒速度':'片段平均速度',s?.kind==='toolPending'?num(s.ms/1000):s?speedNumber(s):empty,s?.kind==='toolPending'?'秒':'tokens/秒'],
+        ['首次响应',response,'秒']
       ];
-      for(const [label,amount,unit,color] of measures){
+      for(const [label,amount,unit] of measures){
         const col=element('div','speed-stat'),value=element('div','speed-value');
-        col.style.setProperty('--part',color);
         value.append(element('b','',amount));
         value.append(element('span','unit',unit));
         col.append(element('span','stat-label',label),value);
@@ -420,7 +420,7 @@
       .input-breakdown{font-size:11px;line-height:1.45;margin-top:3px;opacity:.8}
       .input-breakdown span{white-space:nowrap}
       .input-warning{color:var(--text-warning,#c98930)}
-      .speed-stat,.ctx-entry{border-inline-start:2px solid var(--part);padding-inline-start:7px}
+      .speed-stat:first-child,.ctx-entry{border-inline-start:2px solid var(--part);padding-inline-start:7px}
       .stat-label,.unit{font-size:11px;opacity:.76}.speed-value{display:flex;align-items:baseline;flex-wrap:wrap;gap:0 4px;font-variant-numeric:tabular-nums}
       .speed-value b{font-size:18px;line-height:1.35;font-weight:650}
       .speed-stat:last-child{text-align:right}.speed-stat:last-child .speed-value{justify-content:flex-end;flex-wrap:nowrap;white-space:nowrap}
