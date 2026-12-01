@@ -397,7 +397,8 @@
     const style=document.createElement('style');
     style.textContent=`
       :host{color:inherit;font:inherit;}
-      .strip{position:absolute;left:3px;top:0;transform:translateY(-50%);width:max-content;display:flex;align-items:center;gap:3px;overflow:auto hidden;scrollbar-width:none;line-height:1.4;}
+      /* Work paints its trailing toolbar at z-index 30 across the empty gap. */
+      .strip{position:absolute;z-index:31;left:3px;top:0;transform:translateY(-50%);width:max-content;display:flex;align-items:center;gap:3px;overflow:auto hidden;scrollbar-width:none;line-height:1.4;}
       button{flex:none;display:inline-flex;align-items:center;gap:4px;border:1px solid color-mix(in srgb,currentColor 10%,transparent);border-radius:999px;background:color-mix(in srgb,currentColor 5%,transparent);color:inherit;font:inherit;font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap;padding:2px 6px;line-height:15px;cursor:pointer;}
       button::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ink,#92b9a2)}
       button[data-metric="context"]::before{width:9px;height:9px;background:conic-gradient(var(--ink) var(--used),color-mix(in srgb,currentColor 26%,transparent) 0);mask:radial-gradient(circle,transparent 43%,black 48%)}
