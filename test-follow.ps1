@@ -1,6 +1,24 @@
-param([string]$ScriptDirectory=$PSScriptRoot)
+param([string]$ScriptDirectory=$PSScriptRoot,[switch]$CheckInstalledDesktop)
 $ErrorActionPreference='Stop'
 . (Join-Path $ScriptDirectory 'follow-codex.ps1')
+
+if($CheckInstalledDesktop){
+    $desktop=Get-CapsuleDesktopExecutable
+    $prepared=New-CapsuleDesktopLaunch $desktop $null
+    try{
+        # A suspended copy lets us inspect what Windows actually passed
+        # without opening a window, acquiring the app lock or replacing GPT.
+        $record=Get-CimInstance Win32_Process -Filter "ProcessId=$($prepared.Id)"
+        # PreparedDesktop has already verified the full image path. WMI can
+        # leave ExecutablePath empty until the suspended process is resumed.
+        if(!$record -or !$record.CommandLine){throw 'Windows did not expose the suspended process command line.'}
+        $expectedPrefix='"'+$desktop+'" '
+        if(!$record.CommandLine.StartsWith($expectedPrefix,[StringComparison]::OrdinalIgnoreCase)){
+            throw 'The Windows launch alias was passed as argv[0]; GPT would use a separate instance identity.'
+        }
+    }finally{$prepared.Dispose()}
+    'PASS: the Windows launcher resolves GPT and passes its real executable as argv[0].'
+}
 
 # Stand-ins for a fresh package process and Windows refusing the second launch.
 # No real desktop process is accessed or closed by this regression test.

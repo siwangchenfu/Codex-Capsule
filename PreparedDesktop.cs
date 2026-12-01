@@ -42,7 +42,9 @@ namespace Capsule {
         public static PreparedDesktop Create(string entry, string expectedExe, string arguments) {
             var launch = new PreparedDesktop();
             var startup = new StartupInfo { size = Marshal.SizeOf(typeof(StartupInfo)) };
-            var command = new StringBuilder("\"" + entry + "\" " + arguments);
+            // Windows resolves the registered alias, while GPT uses argv[0]
+            // to select the same Chromium profile as a normal desktop launch.
+            var command = new StringBuilder("\"" + expectedExe + "\" " + arguments);
             const uint createSuspended = 4;
             if (!CreateProcessW(entry, command, IntPtr.Zero, IntPtr.Zero, false,
                     createSuspended, IntPtr.Zero, Path.GetDirectoryName(expectedExe),
