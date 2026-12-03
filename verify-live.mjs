@@ -52,6 +52,7 @@ for(const p of await pages()){
         const rect=e=>{const r=e.getBoundingClientRect();return {l:r.left,r:r.right,y:r.top+r.height/2,w:r.width}};
         const caret=b.querySelector('[data-woodfish-caret]'),cr=caret?.getBoundingClientRect(),br=b.getBoundingClientRect();
         return {strip:rect(sh.querySelector('.strip')),left:rect(left),right:rect(right),
+          insideNativeButton:!!h.closest('button,[role="button"]'),panelAlign:getComputedStyle(sh.querySelector('[popover]')).textAlign,
           shadow:getComputedStyle(outer).boxShadow,focused:outer.matches(':focus-within'),
           themed:!!caret,caret:!!cr&&cr.height>0&&cr.left>=br.left&&cr.right<=br.right&&cr.top>=br.top&&cr.bottom<=br.bottom,
           metrics:[...sh.querySelectorAll('button')].map(e=>e.textContent),
@@ -63,6 +64,8 @@ for(const p of await pages()){
       },action);
       await editor('blur');const idle=await capture();await editor('focus');await sleep(500);const active=await capture();
       assert.ok(active.focused,'Composer focus');
+      assert.equal(active.insideNativeButton,false,'Capsule clicks must not bubble through a native button');
+      assert.equal(active.panelAlign,'start','Panel labels align to the start');
       if(active.themed)assert.ok(active.caret&&active.shadow!==idle.shadow,'Woodfish caret and focus glow');
       const bounds=s=>assert.ok(s.strip.w>0&&s.strip.l>=s.left.r-1&&s.strip.r<=s.right.l+1&&Math.abs(s.strip.y-s.left.y)<5,'same-row geometry');
       bounds(active);

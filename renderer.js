@@ -388,11 +388,13 @@
   }
   function mount(f,composer,next){
     unmount();
-    const leading=f.querySelector('[data-composer-leading-controls]')?.firstElementChild;
+    const leading=f.querySelector('[data-composer-leading-controls]');
     if(!leading)return;
     footer=f;root=composer;id=next;
     host=document.createElement('div');host.dataset.codexCapsule='';host.dataset.thread=id;
-    host.style.cssText='position:relative;display:block;align-self:center;flex:0 0 0;width:0;height:0;min-width:0;box-sizing:border-box';
+    // The leading controls can start with the attachment button itself. Keep
+    // the Capsule outside every native button and out of the footer layout.
+    host.style.cssText='position:absolute;left:0;top:0;display:block;width:0;height:0;min-width:0;box-sizing:border-box';
     shadow=host.attachShadow({mode:'open'});
     const style=document.createElement('style');
     style.textContent=`
@@ -411,7 +413,7 @@
       .strip.has-error button{padding-inline:4px;gap:3px}
       button[data-metric="error"]{--ink:#df7e78;color:color-mix(in srgb,#df7e78 88%,currentColor);background:color-mix(in srgb,#df7e78 12%,transparent)}
       button[data-phase="retry"]{--ink:#d9a44d;color:var(--ink);background:color-mix(in srgb,#d9a44d 12%,transparent)}
-      [popover]{min-width:min(208px,90vw);max-width:min(330px,96vw);border-radius:13px;padding:12px 15px;background:color-mix(in srgb,var(--color-background-elevated,Canvas) 93%,transparent);backdrop-filter:blur(14px);line-height:1.55;font-size:13px}
+      [popover]{text-align:start;min-width:min(208px,90vw);max-width:min(330px,96vw);border-radius:13px;padding:12px 15px;background:color-mix(in srgb,var(--color-background-elevated,Canvas) 93%,transparent);backdrop-filter:blur(14px);line-height:1.55;font-size:13px}
       .heading{display:block;font-weight:650;font-size:15px;margin-bottom:6px}
       .quota-list{display:grid;grid-template-columns:max-content max-content 13px minmax(0,1fr);column-gap:7px}
       .quota-row{display:grid;grid-template-columns:subgrid;grid-column:1/-1;align-items:center;min-height:25px;font-variant-numeric:tabular-nums}
@@ -461,7 +463,7 @@
     pop.onpointerenter=()=>clearTimeout(hideTimer);pop.onpointerleave=leave;
     pop.onclick=event=>{if(event.button===0&&active==='context'&&!pinned)show('context',true)};
     const ownPop=pop;pop.addEventListener('toggle',()=>{if(pop===ownPop&&!pop.matches(':popover-open')){active='';pinned=false;contextHistoryOpen=false}});
-    shadow.append(style,strip,pop);leading.append(host);draw(null);
+    shadow.append(style,strip,pop);f.append(host);draw(null);
     sizing=new ResizeObserver(fit);sizing.observe(f);sizing.observe(leading);
     const input=f.querySelector('[data-composer-input]');if(input)sizing.observe(input);
     const trailing=f.querySelector('[data-composer-trailing-controls]');if(trailing)sizing.observe(trailing);
@@ -470,7 +472,7 @@
       scheduleFit();
     });
     toolbarWatch.observe(f,{attributes:true,attributeFilter:['data-composer-layout','data-composer-rows','data-dictation-view']});
-    for(const group of [leading.parentElement,trailing])if(group)toolbarWatch.observe(group,{
+    for(const group of [leading,trailing])if(group)toolbarWatch.observe(group,{
       subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['class','style','hidden','aria-hidden']
     });
     updateQuestionLayout();fit();
