@@ -1,5 +1,4 @@
-# Watches only while the renderer is unavailable. The parent's stdin pipe
-# closes on service shutdown, including when the service exits unexpectedly.
+param([string]$NodePath)
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'start-codex.ps1')
 
@@ -40,7 +39,7 @@ function Invoke-CapsuleFreshStart($process,$exe,$stateDir){
     $replacementId=$prepared.Id
     try{
         $process.Refresh()
-        if($end.IsCompleted -or $process.HasExited -or ([DateTime]::UtcNow-$born).TotalSeconds -gt 8){return}
+        if([IO.File]::Exists((Join-Path $stateDir 'stop.signal')) -or $process.HasExited -or ([DateTime]::UtcNow-$born).TotalSeconds -gt 8){return}
         if($process.MainWindowHandle -ne [IntPtr]::Zero){
             if(!$process.CloseMainWindow() -or !$process.WaitForExit(2500)){return}
         }else{
@@ -64,34 +63,105 @@ function Invoke-CapsuleFreshStart($process,$exe,$stateDir){
     }
 }
 
-if($MyInvocation.InvocationName -ne '.'){
-    $session=[Diagnostics.Process]::GetCurrentProcess().SessionId
-    $userSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+function Invoke-CapsuleBoundWorker($target,$node,$main,$dir){
+    if($target.HasExited){return}
+    $info=[Diagnostics.ProcessStartInfo]::new()
+    $info.FileName=$node
+    $info.Arguments='--disable-warning=ExperimentalWarning "'+$main+'" '+$target.Id
+    $info.WorkingDirectory=$dir
+    $info.UseShellExecute=$false
+    $info.CreateNoWindow=$true
+    $info.RedirectStandardInput=$true
+    $worker=[Diagnostics.Process]::Start($info)
+    try{
+        $stopFile=Join-Path $dir 'stop.signal'
+        while(!$worker.HasExited -and ![IO.File]::Exists($stopFile)){
+            if($target.WaitForExit(1000)){break}
+        }
+    }finally{
+        try{$worker.StandardInput.Close()}catch{}
+        # This handle belongs solely to the worker we created.
+        if(!$worker.WaitForExit(12000)){$worker.Kill();$worker.WaitForExit()}
+        $worker.Dispose()
+    }
+}
+
+function Watch-CapsuleDesktop($stateDir,$nodePath){
+    $marker=Join-Path $env:APPDATA 'Codex\web\Codex\DevToolsActivePort'
+    $legacy=Join-Path $env:LOCALAPPDATA 'Woodfish\codex-state.json'
+    $own=Join-Path $stateDir 'desktop.json'
+    $stopFile=Join-Path $stateDir 'stop.signal'
     $startedAfter=[DateTime]::UtcNow.AddSeconds(-8)
-    $stateDir=Join-Path $env:LOCALAPPDATA 'CodexCapsule'
-    $inputPipe=[IO.StreamReader]::new([Console]::OpenStandardInput())
-    $end=$inputPipe.ReadLineAsync()
+    $follow=[IO.File]::Exists((Join-Path $stateDir 'follow.enabled'))
+    $desktop=$null
     $seen=@{}
-    while(!$end.IsCompleted){
+    $lastStamp=$null
+    $retryAt=[DateTime]::MinValue
+    $delay=1
+    while(![IO.File]::Exists($stopFile)){
         $now=[DateTime]::UtcNow
         foreach($key in @($seen.Keys)){if(($now-$seen[$key]).TotalSeconds -gt 15){$seen.Remove($key)}}
+        # GPT rewrites its own marker on startup. This resets the retry delay.
+        $stamp=([IO.File]::GetLastWriteTimeUtc($marker).Ticks,[IO.File]::GetLastWriteTimeUtc($own).Ticks,[IO.File]::GetLastWriteTimeUtc($legacy).Ticks) -join '/'
+        if($stamp -ne $lastStamp){$lastStamp=$stamp;$retryAt=[DateTime]::MinValue;$delay=1}
+        $canResolve=$now -ge $retryAt -and ([IO.File]::Exists($marker) -or [IO.File]::Exists($own) -or [IO.File]::Exists($legacy))
+        $desktopPresent=$false
         foreach($name in 'ChatGPT','Codex'){
+            if(!$follow -and !$canResolve){break}
             foreach($p in [Diagnostics.Process]::GetProcessesByName($name)){
                 try{
                     $born=$p.StartTime.ToUniversalTime()
-                    if($p.SessionId -ne $session -or $born -lt $startedAfter -or ($now-$born).TotalSeconds -gt 8){continue}
+                    if($p.SessionId -ne $session){continue}
                     $key="$($p.Id)/$($born.Ticks)"
-                    if($seen.ContainsKey($key)){continue}
-                    $seen[$key]=$born
+                    $fresh=$follow -and $born -ge $startedAfter -and ($now-$born).TotalSeconds -le 8 -and !$seen.ContainsKey($key)
+                    if(!$fresh -and (!$canResolve -or $desktopPresent)){continue}
                     # Most Codex-named processes are CLI tools. Resolve the
                     # registered desktop package only for plausible app starts.
                     if($p.Path -notmatch '[\\/]OpenAI\.Codex_[^\\/]+_2p2nqsd0c76g0[\\/]'){continue}
+                    $desktopPresent=$true
+                    if(!$fresh){continue}
+                    $seen[$key]=$born
                     if($null -eq $desktop -or $desktop -ine $p.Path){$desktop=Get-CapsuleDesktopExecutable}
-                    if(Invoke-CapsuleFreshStart $p $desktop $stateDir){return}
-                }catch{if($p.HasExited -eq $false){Write-Verbose $_.Exception.Message}}
+                    if(Invoke-CapsuleFreshStart $p $desktop $stateDir){$canResolve=$true}
+                }catch{Write-Verbose $_.Exception.Message}
                 finally{$p.Dispose()}
             }
         }
-        [void]$end.Wait(950)
+        if($canResolve -and $desktopPresent){
+            try{
+                # Re-read the package registration on recovery; updates change the executable path.
+                $desktop=Get-CapsuleDesktopExecutable
+                $target=Get-CapsuleRunningDesktop $desktop $stateDir $marker $legacy $session $userSid
+                if($target){
+                    try{
+                        Invoke-CapsuleBoundWorker $target $NodePath (Join-Path $stateDir 'capsule.mjs') $stateDir
+                        if($target.HasExited){$delay=1}
+                    }
+                    finally{$target.Dispose()}
+                }
+            }catch{Write-Verbose $_.Exception.Message}
+            $retryAt=[DateTime]::UtcNow.AddSeconds($delay)
+            $delay=[Math]::Min(120,$delay*2)
+        }
+        Start-Sleep -Milliseconds 950
+    }
+}
+
+if($MyInvocation.InvocationName -ne '.'){
+    if(!$NodePath){$NodePath=(Get-Command node.exe -ErrorAction Stop).Source}
+    $session=[Diagnostics.Process]::GetCurrentProcess().SessionId
+    $userSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $stateDir=Join-Path $env:LOCALAPPDATA 'CodexCapsule'
+    $watchFile=Join-Path $stateDir 'watcher.json'
+    $mutex=[Threading.Mutex]::new($false,('Local\CodexCapsule.Follower.'+$userSid))
+    try{$locked=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$locked=$true}
+    if(!$locked){$mutex.Dispose();return}
+    try{
+        [IO.File]::WriteAllText($watchFile,(@{pid=$PID}|ConvertTo-Json -Compress))
+        Watch-CapsuleDesktop $stateDir $NodePath
+    }finally{
+        if([IO.File]::Exists($watchFile)){[IO.File]::Delete($watchFile)}
+        $mutex.ReleaseMutex()
+        $mutex.Dispose()
     }
 }

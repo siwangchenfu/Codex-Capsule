@@ -1,8 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-async function readPages(file,own) {
+async function readPages(file,own,desktopPid) {
   const state = JSON.parse(await fs.readFile(file,'utf8'));
+  if(desktopPid && state.pid!==desktopPid)return [];
   if (!Number.isInteger(state.port) || state.port < 1 || state.port > 65535) throw Error('Invalid local renderer port');
   const endpoint = new URL('http://127.0.0.1:'+state.port);
   if(own){
@@ -20,9 +21,9 @@ async function readPages(file,own) {
   });
 }
 
-export async function pages(base=process.env.LOCALAPPDATA){
-  const own=await readPages(path.join(base,'CodexCapsule','desktop.json'),true).catch(()=>[]);
-  if(own.length)return own;
+export async function pages(base=process.env.LOCALAPPDATA,desktopPid=null){
+  const own=await readPages(path.join(base,'CodexCapsule','desktop.json'),true,desktopPid).catch(()=>[]);
+  if(own.length||desktopPid)return own;
   return readPages(path.join(base,'Woodfish','codex-state.json'),false).catch(()=>[]);
 }
 
