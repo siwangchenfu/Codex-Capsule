@@ -465,6 +465,11 @@
     const ownPop=pop;pop.addEventListener('toggle',()=>{if(pop===ownPop&&!pop.matches(':popover-open')){active='';pinned=false;contextHistoryOpen=false}});
     shadow.append(style,strip,pop);f.append(host);draw(null);
     sizing=new ResizeObserver(fit);sizing.observe(f);sizing.observe(leading);
+    // An attachment above the footer can move the positioning origin while
+    // the entire bottom toolbar keeps its previous dimensions.
+    if(host.offsetParent)sizing.observe(host.offsetParent);
+    const attachments=composer.querySelector('[data-composer-attachments]');
+    if(attachments)sizing.observe(attachments);
     const input=f.querySelector('[data-composer-input]');if(input)sizing.observe(input);
     const trailing=f.querySelector('[data-composer-trailing-controls]');if(trailing)sizing.observe(trailing);
     toolbarWatch=new MutationObserver(records=>{
